@@ -91,16 +91,24 @@ wait_vpn() {
   done
 }
 
-# ---------- stage 3: home pc reachable ----------
+# ---------- stage 3: home pc reachable (with Wake-on-LAN) ----------
+# Config keys: HOME_PC_MAC (required for WoL), HOME_PC_WOL (default on),
+# HOME_PC_WAKE_WAIT (seconds to wait after sending magic packet).
 wait_homepc() {
   set_state HOME_PC_CHECK
   tries=0
   while true; do
-    # TCP probe via nc (busybox) or bash /dev/tcp equivalent
     if nc -z -w 3 "$HOME_PC_ADDRESS" "$HOME_PC_RDP_PORT" 2>/dev/null; then
       set_state HOME_PC_REACHABLE; return 0
     fi
     tries=$((tries+1))
+    # after a few probes, assume the PC is asleep → send WoL magic packet
+    if [ "${HOME_PC_WOL:-1}" = "1" ] && [ -n "${HOME_PC_MAC:-}" ] \
+       && [ $((tries % 6)) -eq 0 ]; then
+      say "home PC not answering — sending Wake-on-LAN (${HOME_PC_MAC})"
+      /usr/bin/homeos-wol "$HOME_PC_MAC" "$HOME_PC_ADDRESS" 2>&1 | while read -r l; do say "$l"; done
+      sleep "${HOME_PC_WAKE_WAIT:-40}"   # give it time to boot
+    fi
     printf '  HOME PC OFFLINE / Retry #%d\n' "$tries" > "$UI_LOG" 2>/dev/null
     sleep 10
   done
@@ -128,12 +136,14 @@ run_rdp() {
 mkdir -p /run/homeos
 set_state BOOT
 
-# pull config from USB if present (mounted at /mnt/usb by homeos-mount)
-if [ -f /mnt/usb/homeos.conf ]; then
-  mkdir -p /etc/homeos && cp -a /mnt/usb/. /etc/homeos/
-  chmod 600 /etc/homeos/*.key /etc/homeos/*.creds 2>/dev/null
-  [ -r /etc/homeos/homeos.conf ] && . /etc/homeos/homeos.conf
+# config: /etc/homeos/homeos.conf (normally copied from USB by homeos-mount)
+[ -r /etc/homeos/homeos.conf ] && . /etc/homeos/homeos.conf
+# resolve home PC address (tailnet fallback)
+HOME_PC_ADDRESS=${HOME_PC_ADDRESS:-}
+if [ -z "$HOME_PC_ADDRESS" ] || [ "$HOME_PC_ADDRESS" = "home-pc" ]; then
+  HOME_PC_ADDRESS=${HOME_PC_TAILNET_IP:-$HOME_PC_ADDRESS}
 fi
+HOME_PC_RDP_PORT=${HOME_PC_RDP_PORT:-3389}
 
 if [ "$HOMEOS_RECOVERY" = "1" ]; then
   set_state RECOVERY
