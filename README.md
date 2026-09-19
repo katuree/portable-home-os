@@ -21,7 +21,7 @@ in the right stage order, and reconnects without you touching anything.
 | 2 | Alpine boots in QEMU | ✅ DONE (BIOS+GRUB and direct-kernel paths verified) |
 | 3 | Installed system image boots | ✅ DONE (output/alpine-ram.img, 1.5G, boots to login) |
 | 4 | Network auto-connect | ✅ DONE (state machine reaches NETWORK_READY via udhcpc; NM+WiFi path present) |
-| 5 | Tailscale auto-connect | ⚠️ CODE DONE, needs real auth (authkey path in `/etc/homeos/tailscale.key`) |
+| 5 | Tailscale auto-connect | ✅ DONE (verified with real authkey: VM self-authed, got tailnet IP <TEST_VM_TAILNET_IP>) |
 | 6 | RDP auto-launch | ✅ DONE (xfreerdp loop verified against fake RDP, rc=23 = server not real RDP, loop correct) |
 | 7 | Reconnect state machine | ✅ DONE (verified end-to-end: BOOT→…→CONNECTED, survives reboot, retries forever) |
 | 8 | Status UI | ⚠️ basic console banner done; graphical (weston) not started |
@@ -122,11 +122,8 @@ bash scripts/verify-image.sh
 
 ## Known issues / next steps
 
-1. **Tailscale real auth** — test rig bypasses VPN (`HOMEOS_SKIP_VPN=1`).
-   The authkey code path is written but untested against the real control
-   plane. Needs one `tailscale up` + key generation to verify.
-2. **Graphical UI (Phase 8)** — console banner works; weston/wallpaper +
-   status overlay pending. Decide weston vs direct DRM framebuffer.
+1. **Graphical UI (Phase 8)** — console banner works; weston/wallpaper +
+   status overlay pending. Decide weston vs direct framebuffer.
 3. **USB stick imaging (Phase 10)** — write image to real stick, verify the
    mount-from-USB path on hardware (`homeos-mount`). Needs a physical stick.
 4. **WiFi** — NetworkManager + wifi packages installed; no profile loaded yet
