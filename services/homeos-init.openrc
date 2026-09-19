@@ -1,0 +1,9 @@
+#!/sbin/openrc-run
+description="Portable Home OS state machine"
+command="/usr/bin/homeos-init"
+command_background=true
+pidfile="/run/homeos-init.pid"
+depend() {
+ need net
+ after networking
+}

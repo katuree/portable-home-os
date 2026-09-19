@@ -1,0 +1,5 @@
+donor/
+output/
+__pycache__/
+*.img
+*.b64
