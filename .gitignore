@@ -3,3 +3,7 @@ output/
 __pycache__/
 *.img
 *.b64
+
+# secrets — never commit
+tailscale.key
+rdp.creds
