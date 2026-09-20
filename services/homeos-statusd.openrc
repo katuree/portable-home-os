@@ -1,0 +1,12 @@
+#!/bin/openrc-run
+# homeos-statusd — graphical status screen for Portable Home OS (Phase 8).
+# Draws the live state-machine status on tty1 until RDP takes over.
+
+description="Portable Home OS status screen"
+command="/usr/bin/homeos-statusd"
+command_background="yes"
+pidfile="/run/homeos-statusd.pid"
+depend() {
+    need homeos-init
+    after getty
+}
