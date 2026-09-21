@@ -23,6 +23,10 @@ def rpc(obj, t=600):
     s.close()
     return json.loads(data.decode(errors="replace").split("\n")[0])
 
+def cmd(text, t=8.0, quiet=0.5):
+    r = rpc({"cmd": text, "t": t, "quiet": quiet}, t=t + 10)
+    return r.get("out", r if isinstance(r, str) else "")
+
 if __name__ == "__main__":
     a = sys.argv[1:]
     if not a:

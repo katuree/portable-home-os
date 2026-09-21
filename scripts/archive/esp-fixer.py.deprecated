@@ -1,0 +1,233 @@
+#!/usr/bin/env python3
+"""esp-fixer.py — format output/alpine-ram.img partition 1 (sectors
+2048..411647) as a REAL minimal FAT32 ESP, host-side, containing:
+
+    /EFI/BOOT/BOOTX64.EFI   (real GRUB EFI from donor ISO, or 32K MZ fallback)
+    /GRUB/GRUB.CFG          (kernel command line pointing at (,2) = ext4 root)
+    /BOOT/                  (empty dir; kernel stays on p2)
+
+Layout: MBR and p2 (ext4 root) untouched. Idempotent.
+Geometry: reserved=8 (boot=0, FSInfo=1, backup-boot=6, backup-FSInfo=7, FAT1@8).
+
+Verify after:  python scripts/verify-esp.py   (walks the FAT like an OS would)
+"""
+import math, os, struct
+
+ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+IMG = os.path.join(ROOT, "output", "alpine-ram.img")
+
+P1_START = 2048
+P1_SECTORS = 409600
+SECTOR = 512
+VOL = b"HOMEOS_ESP"
+
+# ---------------- geometry (match mkfs.fat conventions OVMF expects) ----------
+# OVMF's FAT driver is pickier than a hand-rolled layout: it wants the classic
+# mkfs.vfat reserved=32 layout (FSInfo=1, backup-boot=6, backup-FSInfo=7, spare
+# sectors up to 31, FATs from 32) and consistent FSInfo free counts.
+reserved, spc, fats = 32, 1, 2
+spfat = 1598        # ceil((clusters+2)*4/512); clusters = (409600-32-2*1598)/1
+def _fit():
+    global spfat
+    for _ in range(60):
+        cl = (P1_SECTORS - reserved - fats * spfat) // spc
+        sf = -(-(cl + 2) * 4 // SECTOR)
+        if sf == spfat:
+            return cl
+        spfat = sf
+    raise RuntimeError("spfat did not converge")
+cl_count = _fit()
+data_start = reserved + fats * spfat
+fsinfo = 1
+bkboot = 6          # backup boot @6, backup FSInfo @7 (classic mkfs.fat layout)
+print(f"geom: reserved={reserved} spc={spc} fats={fats} spfat={spfat} "
+      f"clusters={cl_count} data_sector={data_start}")
+
+# ---------------- EFI payload ----------------
+real_efi_path = os.path.join(ROOT, "donor", "iso", "bootx64.efi")
+efi_bin = None
+if os.path.exists(real_efi_path):
+    efi_bin = open(real_efi_path, "rb").read()
+    assert efi_bin[:2] == b"MZ", "donor bootx64.efi is not a PE image"
+efi_len = len(efi_bin) if efi_bin else 32 * 1024
+efi_clusters = (efi_len + spc * SECTOR - 1) // (spc * SECTOR)
+
+# ---------------- cluster allocation ----------------
+next_cl = [2]
+def take(n=1):
+    c = next_cl[0]
+    next_cl[0] += n
+    assert next_cl[0] - 2 <= cl_count, "out of clusters"
+    return c
+
+root_cl    = take()
+efi_cl     = take()
+grub_cl    = take()
+bootdir_cl = take()          # spare root-level \BOOT dir (harmless)
+bootx64_cl = take(efi_clusters)
+grubcfg_cl = take()
+boot_cl    = take()          # \EFI\BOOT
+
+def d11(name):
+    name = name.upper()
+    if "." in name:
+        b, e = name.split(".", 1)
+    else:
+        b, e = name, ""
+    return b.ljust(8)[:8].encode() + e.ljust(3)[:3].encode()
+
+def ent(name, attr, cl, size=0):
+    e = bytearray(32)
+    e[0:11] = d11(name)
+    e[11] = attr
+    e[20:22] = struct.pack("<H", (cl >> 16) & 0xFFFF)
+    e[26:28] = struct.pack("<H", cl & 0xFFFF)
+    e[28:32] = struct.pack("<I", size)
+    return bytes(e)
+
+DIR, FILE = 0x10, 0x20
+
+grub_cfg = (b"set timeout=3\nset default=0\n"
+            b"set prefix=($root)/grub\n"
+            b'menuentry "Portable Home OS (UEFI)" {\n'
+            b"  linux (,2)/boot/vmlinuz-virt "
+            b"root=UUID=d5ca4451-0959-4eba-960a-9b45b80b6e16 "
+            b"modules=sd-mod,usb-storage,ext4 quiet "
+            b"console=ttyS0,115200 console=tty0\n"
+            b"  initrd (,2)/boot/initramfs-virt\n}\n")
+
+vol_entry = bytearray(32)
+vol_entry[0:11] = VOL.ljust(11)[:11]
+vol_entry[11] = 0x08                       # volume label attribute
+root_entries = [bytes(vol_entry), ent("EFI", DIR, efi_cl),
+                ent("GRUB", DIR, grub_cl), ent("BOOT", DIR, bootdir_cl)]
+efi_entries = [ent(".", DIR, efi_cl), ent("..", DIR, root_cl),
+               ent("BOOT", DIR, boot_cl)]
+boot_entries = [ent(".", DIR, boot_cl), ent("..", DIR, efi_cl),
+                ent("BOOTX64.EFI", FILE, bootx64_cl, efi_len)]
+grub_entries = [ent(".", DIR, grub_cl), ent("..", DIR, root_cl),
+                ent("GRUB.CFG", FILE, grubcfg_cl, len(grub_cfg))]
+bootdir_entries = [ent(".", DIR, bootdir_cl), ent("..", DIR, root_cl)]
+
+def pad(b):
+    return b + b"\x00" * ((-len(b)) % SECTOR)
+
+# ---------------- FAT map ----------------
+EOC = 0x0FFFFFF8
+FAT_ENTRIES = {0: 0x0FFFFFF8, 1: 0x0FFFFFFF}
+for dcl in (root_cl, efi_cl, boot_cl, grub_cl, bootdir_cl, grubcfg_cl):
+    FAT_ENTRIES[dcl] = EOC
+for i in range(efi_clusters):
+    c = bootx64_cl + i
+    FAT_ENTRIES[c] = EOC if i == efi_clusters - 1 else c + 1
+
+def pack_fat():
+    out = bytearray()
+    for k in range(cl_count + 2):
+        v = FAT_ENTRIES.get(k, 0)
+        out.extend(struct.pack("<I", v & 0x0FFFFFFF))
+    out += b"\x00" * ((-len(out)) % SECTOR)
+    return out[:spfat * SECTOR]
+
+# ---------------- boot sector (BPB offsets: 0=OEMName@3..11, 11=BytsPerSec) ----------------
+bs = bytearray(SECTOR)
+bs[0:3]   = b"\xEB\x58\x90"          # jmp boot + nop
+bs[3:11]  = b"mkfs.fat "             # BS_OEMName (8)
+bs[11:13] = struct.pack("<H", SECTOR)
+bs[13] = spc
+bs[14:16] = struct.pack("<H", reserved)
+bs[16] = fats
+bs[17:19] = struct.pack("<H", 0)
+bs[19:21] = struct.pack("<H", 0)
+bs[21] = 0xF8
+bs[22:24] = struct.pack("<H", 0)
+bs[24:26] = struct.pack("<H", 0x3F)
+bs[26:28] = struct.pack("<H", 0)              # ReservedTracks
+bs[28:32] = struct.pack("<I", P1_SECTORS)     # BPB_TotSec32 (offset 28 in FAT32 BPB)
+bs[32:36] = struct.pack("<I", P1_START)       # BPB_HiddSec  (offset 32; partition start LBA)
+bs[36:40] = struct.pack("<I", spfat)
+bs[40:42] = struct.pack("<H", 0)
+bs[42:44] = struct.pack("<H", 0)
+bs[44:48] = struct.pack("<I", root_cl)
+bs[48:50] = struct.pack("<H", fsinfo)
+bs[50:52] = struct.pack("<H", bkboot)
+bs[66] = 0x29
+bs[67:71] = b"0123"
+bs[71:82] = VOL.ljust(11)[:11]
+bs[82:90] = b"FAT32   "
+bs[510:512] = b"\x55\xAA"
+
+# ---------------- FSInfo ----------------
+fi = bytearray(SECTOR)
+fi[0:4] = struct.pack("<I", 0x41615252)
+fi[480:484] = struct.pack("<I", cl_count - (next_cl[0] - 2))
+fi[484:488] = struct.pack("<I", 2)
+fi[488:492] = struct.pack("<I", 0x61417272)
+fi[510:512] = b"\x55\xAA"
+
+# ---------------- assemble p1 region ----------------
+region = bytearray(P1_SECTORS * SECTOR)
+def put(secc_off, data):
+    region[secc_off * SECTOR: secc_off * SECTOR + len(data)] = data
+
+put(0, bytes(bs))
+put(fsinfo, bytes(fi))
+put(bkboot, bytes(bs))
+put(bkboot + 1, bytes(fi))
+fatb = pack_fat()
+for n in range(fats):
+    put(reserved + n * spfat, fatb)
+
+def write_dir(cl, entries):
+    put(data_start + (cl - 2) * spc, pad(b"".join(entries)))
+
+write_dir(root_cl, root_entries)
+write_dir(efi_cl, efi_entries)
+write_dir(boot_cl, boot_entries)
+write_dir(grub_cl, grub_entries)
+write_dir(bootdir_cl, bootdir_entries)
+put(data_start + (grubcfg_cl - 2) * spc, grub_cfg)
+
+# BOOTX64.EFI content: real GRUB binary if available, else MZ/PE stub
+if efi_bin is not None:
+    efi_data = efi_bin + b"\x00" * ((-len(efi_bin)) % (spc * SECTOR))
+else:
+    stub = bytearray(efi_clusters * spc * SECTOR)
+    stub[0:2] = b"MZ"
+    stub[60:64] = struct.pack("<I", 0x100)
+    stub[0x100:0x104] = b"PE\x00\x00"
+    stub[0x104:0x106] = struct.pack("<H", 0x8664)
+    stub[0x106:0x108] = struct.pack("<H", 0)
+    efi_data = bytes(stub)
+put(data_start + (bootx64_cl - 2) * spc, efi_data)
+
+# ---------------- MBR partition table (p1 ESP + p2 root) ----------------
+P2_START = 411648
+P2_SECTORS = 2865152
+mbr = bytearray(SECTOR)
+def pte(idx, boot, typ, start, size):
+    e = 446 + 16 * idx
+    mbr[e] = 0x80 if boot else 0x00
+    # CHS fields left as 0xFF/0x00 filler (LBA-only firmware ignores them)
+    mbr[e+1:e+4] = b"\xff\xff\xff"
+    mbr[e+4] = typ
+    mbr[e+5:e+8] = b"\xff\xff\xff"
+    mbr[e+8:e+12] = struct.pack("<I", start)
+    mbr[e+12:e+16] = struct.pack("<I", size)
+pte(0, 1, 0xEF, P1_START, P1_SECTORS)      # p1: EFI System Partition type (OVMF boot mgr requires 0xEF)
+pte(1, 0, 0x83, P2_START, P2_SECTORS)      # p2: Linux ext4
+mbr[510:512] = b"\x55\xAA"
+
+# ---------------- write into image ----------------
+with open(IMG, "r+b") as f:
+    f.seek(0)
+    f.write(bytes(mbr))
+    f.seek(P1_START * SECTOR)
+    f.write(region)
+    f.flush()
+    os.fsync(f.fileno())
+
+kind = f"REAL GRUB EFI ({len(efi_bin)} bytes)" if efi_bin else "32K MZ placeholder"
+print(f"WROTE clean FAT32 ESP into p1 of {os.path.basename(IMG)} "
+      f"({len(region)} bytes @ sector {P1_START}); BOOTX64.EFI = {kind}")
+print("NEXT: python scripts/verify-esp.py  (must show the same tree)")

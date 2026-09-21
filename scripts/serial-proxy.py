@@ -40,7 +40,10 @@ def reader(s):
     global dead
     try:
         while True:
-            data = s.recv(65536)
+            try:
+                data = s.recv(65536)
+            except socket.timeout:
+                continue          # idle serial is NORMAL; never kill the reader
             if not data:
                 break
             with lock:
@@ -52,6 +55,7 @@ def reader(s):
                 pass
     finally:
         dead = True
+        print("[proxy] qemu serial connection closed (reader EOF)", flush=True)
 
 def get_bytes_since(marker: int) -> bytes:
     with lock:

@@ -95,6 +95,10 @@ Secrets on the stick (chmod 600 once copied to /etc/homeos):
 
 | Script | Purpose |
 |---|---|
+| `scripts/mk_esp.py` | **the single canonical p1/ESP writer** — builds FAT32 ESP, pyfatfs cross-verify, injects, writes `alpine-ram.img.p1-sha256` sidecar |
+| `scripts/esp_guard.py` | p1 checksum guard: `require()` refuses boots on stale p1 (wired into boot-probe); sidecar written by mk_esp |
+| `scripts/check-cfg-paths.py` | raw sector walk of on-disk p1: ESP tree, GRUB.CFG hashes/prefix placement, no boot cycle |
+| `scripts/verify-esp.py` | walk p1 FAT32; PASS only if /EFI/BOOT/BOOTX64.EFI exists (expect MBR `p1: type=0xef`) |
 | `scripts/phase3-boot.sh` | build base image via setup-disk (QEMU + donor ISO) |
 | `scripts/boot-image-bios.sh` | boot installed image (BIOS/GRUB chain) |
 | `scripts/boot-image-grub.sh` | boot installed image (UEFI/GRUB chain) |
@@ -103,6 +107,15 @@ Secrets on the stick (chmod 600 once copied to /etc/homeos):
 | `scripts/serial-run.py` | persistent serial driver helper |
 | `scripts/verify-image.sh` | cold-boot assert: state ≥ HOME_PC_CHECK in 3 min |
 | `tests/fake-rdp.c` | loopback RDP-port listener for state-machine tests |
+
+**One-writer rule:** only `mk_esp.py` may inject p1. Every other ESP writer
+(esp-fixer, esp-build, esp-fsinfo-fix, mk-donor-esp, mk-esp2) is retired to
+`scripts/archive/*.py.deprecated` — see `docs/findings/2026-09-21-two-writer-mbr-collision.md`.
+The canonical ESP layout is `/EFI/BOOT/BOOTX64.EFI` + GRUB.CFG dual-placed
+(`/BOOT/GRUB/GRUB.CFG` for prefix, `EFI/BOOT/GRUB/GRUB.CFG` for the
+dir-of-image fallback). The irregular `/EFI/BOOTX64.EFI` seen in older images
+was an accident of the retired esp-fixer — never a supported layout; do not
+treat it as viable.
 
 ## Build & test (current loop)
 
