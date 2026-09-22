@@ -22,8 +22,8 @@ mkdir -p "$ROOT/boot/efivars"
 case "$COMBO" in
   q35-bios) M=(-machine q35 -drive if=none,file="$DISK",id=disk0 -device ide-hd,bus=ide.0,unit=0,drive=disk0,bootindex=0) ;;
   pc-bios)  M=(-machine pc  -drive if=none,file="$DISK",id=disk0 -device ide-hd,bus=ide.0,unit=0,drive=disk0,bootindex=0) ;;
-  q35-uefi) M=(-machine q35 -drive if=pflash,format=raw,readonly=on,file="$QEMU_DIR/share/edk2-i386-code.fd" -drive if=pflash,format=raw,file="$VARS" -drive if=none,file="$DISK",id=disk0 -device ide-hd,bus=ide.1,unit=0,drive=disk0,bootindex=0) ;;
-  pc-uefi)  M=(-machine pc  -drive if=pflash,format=raw,readonly=on,file="$QEMU_DIR/share/edk2-i386-code.fd" -drive if=pflash,format=raw,file="$VARS" -drive if=none,file="$DISK",id=disk0 -device ide-hd,bus=ide.0,unit=0,drive=disk0,bootindex=0) ;;
+  q35-uefi) M=(-machine q35 -drive if=pflash,format=raw,readonly=on,file="$QEMU_DIR/share/edk2-x86_64-code.fd" -drive if=pflash,format=raw,file="$VARS" -drive if=none,file="$DISK",id=disk0 -device ide-hd,bus=ide.1,unit=0,drive=disk0,bootindex=0) ;;
+  pc-uefi)  M=(-machine pc  -drive if=pflash,format=raw,readonly=on,file="$QEMU_DIR/share/edk2-x86_64-code.fd" -drive if=pflash,format=raw,file="$VARS" -drive if=none,file="$DISK",id=disk0 -device ide-hd,bus=ide.0,unit=0,drive=disk0,bootindex=0) ;;
   *) echo "unknown combo $COMBO"; exit 2 ;;
 esac
 

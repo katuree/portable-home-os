@@ -33,16 +33,21 @@ def chain(cl):
         out += f.read(512 * spc); cl = nxt(cl)
     return out
 
+def dname(e):
+    """Proper 8.3 rendering: bytes 0-8 + '.' + bytes 8-11 (strip padding)."""
+    b = e[0:8].decode(errors="replace").rstrip()
+    x = e[8:11].decode(errors="replace").rstrip()
+    return f"{b}.{x}" if x else b
+
 def entries(buf):
-    """Yield (name, attr, cluster, size, is_dotdot)."""
+    """Yield (name, attr, cluster, size, is_dot)."""
     for i in range(0, len(buf), 32):
         e = buf[i:i+32]
         if e[0] == 0: break
-        if e[0] == 0xE5 or e[11] == 0x0F: continue
-        nm = e[:11].decode(errors="replace").strip()
-        dotdot = nm.startswith("..")
-        if nm.startswith("."):
-            yield nm, e[11], 0, 0, dotdot
+        if e[0] == 0xE5 or e[11] == 0x0F: continue  # deleted / LFN record
+        nm = dname(e)
+        if nm in (".", ".."):
+            yield nm, e[11], 0, 0, True
             continue
         cl = int.from_bytes(e[26:28], "little") | (int.from_bytes(e[20:22], "little") << 16)
         yield nm, e[11], cl, int.from_bytes(e[28:32], "little"), False
@@ -55,9 +60,9 @@ def walk_tree():
         cl, path = queue.pop(0)
         if cl in done: continue
         done.add(cl)
-        for nm, attr, c, size, dotdot in entries(chain(cl)):
-            if dotdot: continue
-            p = path + nm.replace(" ", "/") if False else path + nm
+        for nm, attr, c, size, isdot in entries(chain(cl)):
+            if isdot: continue
+            p = path + nm
             yield (p, attr, c, size)
             if attr & 0x10:
                 queue.append((c, p + "/"))
@@ -88,7 +93,6 @@ for p, attr, c, size in items:
 print()
 paths = {p.upper() for p, a, c, s in items if not (a & 0x10)}
 print("placement check (dual hedge vs prefix=/boot/grub):")
-for want in ("/EFI/BOOTX64.EFI", "/EFI/BOOT/BOOTX64.EFI",
-             "/EFI/GRUB/GRUB.CFG", "/BOOT/GRUB/GRUB.CFG"):
-    print(f"  {want}: {'PRESENT' if want in paths else 'absent'}")
+for want in ("/EFI/BOOT/BOOTX64.EFI", "/EFI/BOOT/GRUB/GRUB.CFG", "/BOOT/GRUB/GRUB.CFG"):
+    print(f"  {want}: {'PRESENT' if want in paths else 'ABSENT'}")
 print("GRUB.CFG copies:", len(cfgs), "; all identical:", len({hashlib.sha256(b).hexdigest() for b in cfgs}) <= 1)

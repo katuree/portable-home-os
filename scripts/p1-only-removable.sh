@@ -11,7 +11,7 @@ cp -f "C:/Program Files/qemu/share/edk2-i386-vars.fd" output/esp-test/rem-vars.f
 # which OVMF translates into a Boot#### entry with the right device path (HDD path).
 # For removable path, mark the disk as removable (if=ide, media=disc won't take raw hdd).
 "$QEMU" -machine q35 \
-  -drive if=pflash,format=raw,readonly=on,file="C:/Program Files/qemu/share/edk2-i386-code.fd" \
+  -drive if=pflash,format=raw,readonly=on,file="C:/Program Files/qemu/share/edk2-x86_64-code.fd" \
   -drive if=pflash,format=raw,file=output/esp-test/rem-vars.fd \
   -drive file=output/esp-test/p1-only.img,format=raw,if=ide,index=0,media=disk \
   -m 1024 -accel tcg \

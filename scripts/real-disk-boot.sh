@@ -7,7 +7,7 @@ QEMU='C:/Program files/qemu/qemu-system-x86_64.exe'
 cp -f "C:/Program Files/qemu/share/edk2-i386-vars.fd" output/esp-test/real-vars.fd
 rm -f output/real-serial.log
 "$QEMU" -machine q35 \
-  -drive if=pflash,format=raw,readonly=on,file="C:/Program Files/qemu/share/edk2-i386-code.fd" \
+  -drive if=pflash,format=raw,readonly=on,file="C:/Program Files/qemu/share/edk2-x86_64-code.fd" \
   -drive if=pflash,format=raw,file=output/esp-test/real-vars.fd \
   -drive file=output/alpine-ram.img,format=raw,if=virtio \
   -m 1024 -accel tcg \

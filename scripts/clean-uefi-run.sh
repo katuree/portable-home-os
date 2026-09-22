@@ -17,7 +17,7 @@ cp -f "C:/Program Files/qemu/share/edk2-i386-vars.fd" boot/efivars/ovsec-boot.fd
 LOG=output/matrix-q35-uefi.log
 rm -f "$LOG" 2>/dev/null
 nohup "$QEMU" -machine q35 \
-  -drive if=pflash,format=raw,readonly=on,file="C:/Program Files/qemu/share/edk2-i386-code.fd" \
+  -drive if=pflash,format=raw,readonly=on,file="C:/Program Files/qemu/share/edk2-x86_64-code.fd" \
   -drive if=pflash,format=raw,file=boot/efivars/ovsec-boot.fd \
   -drive if=none,file=output/alpine-ram.img,id=disk0,format=raw -device ide-hd,bus=ide.1,unit=0,drive=disk0,bootindex=0 \
   -m 2048 -smp 2 -accel tcg \

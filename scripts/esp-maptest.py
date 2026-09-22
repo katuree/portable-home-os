@@ -14,7 +14,7 @@ LOG = os.path.join(ROOT, "output", "maptest-serial.log")
 shutil.copy(r"C:/Program Files/qemu/share/edk2-i386-vars.fd", VARS)
 if os.path.exists(LOG): os.remove(LOG)
 p = subprocess.Popen([Q, "-machine", "q35",
-    "-drive", "if=pflash,format=raw,readonly=on,file=C:/Program Files/qemu/share/edk2-i386-code.fd",
+    "-drive", "if=pflash,format=raw,readonly=on,file=C:/Program Files/qemu/share/edk2-x86_64-code.fd",
     "-drive", "if=pflash,format=raw,file=" + VARS,
     "-drive", f"file={IMG},format=raw,if=virtio",
     "-m", "1024", "-accel", "tcg",

@@ -18,7 +18,7 @@ rm -f "$LOG"
 "$QEMU" \
   -machine q35 \
   -m 2048 -smp 2 \
-  -drive if=pflash,format=raw,readonly=on,file="$QEMU_DIR/share/edk2-i386-code.fd" \
+  -drive if=pflash,format=raw,readonly=on,file="$QEMU_DIR/share/edk2-x86_64-code.fd" \
   -drive if=pflash,format=raw,file="$VARS" \
   -drive if=ide,media=cdrom,index=2,file="$ISO" \
   -netdev user,id=n0 -device virtio-net-pci,netdev=n0 \

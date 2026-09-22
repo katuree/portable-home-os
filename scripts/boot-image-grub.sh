@@ -13,7 +13,7 @@ rm -f "$LOG"
 "$QEMU" \
   -machine q35 -accel tcg \
   -m 2048 -smp 2 \
-  -drive if=pflash,format=raw,readonly=on,file="$QEMU_DIR/share/edk2-i386-code.fd" \
+  -drive if=pflash,format=raw,readonly=on,file="$QEMU_DIR/share/edk2-x86_64-code.fd" \
   -drive if=pflash,format=raw,file="$VARS" \
   -drive if=none,file="$DISK",id=disk0 \
   -device ide-hd,bus=ide.1,unit=0,drive=disk0,bootindex=0 \

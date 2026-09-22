@@ -67,8 +67,6 @@ assert initramfs[:2] == b"\x1f\x8b", "initramfs not gzip"
 grub_cfg = (b"set timeout=3\nset default=0\n"
             b"insmod part_msdos\n"
             b"insmod fat\n"
-            b"  search --no-floppy --set=root --file /EFI/BOOT/BOOTX64.EFI\n"
-            b"  echo Found ESP kernel\n"
             b'menuentry "Portable Home OS (UEFI)" {\n'
             b"  linux (hd0,1)/BOOT/VMLINUZ "
             b"root=/dev/sda2 "

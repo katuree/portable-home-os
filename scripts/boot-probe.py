@@ -10,7 +10,7 @@ ROOT = r"G:\Obsidian_Vaults\Mugen\Projects\portable-home-os"
 sys.path.insert(0, os.path.join(ROOT, "scripts"))
 import esp_guard
 Q = r"C:\Program files\qemu\qemu-system-x86_64.exe"
-CODE = r"C:\Program files\qemu\share\edk2-i386-code.fd"
+CODE = r"C:\Program files\qemu\share\edk2-x86_64-code.fd"
 VARSF = os.path.join(ROOT, "boot", "efivars", "ovsec-probe.fd")
 DISK = os.path.join(ROOT, "output", "alpine-ram.img")
 LOGF = os.path.join(ROOT, "output", "fs-q35-uefi.log")
