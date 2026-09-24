@@ -1,0 +1,174 @@
+import os, struct, shutil, subprocess, socket, time
+os.chdir(r"G:\Obsidian_Vaults\Mugen\Projects\portable-home-os")
+
+# ---- 1) kill leftovers so the file handle is released ----
+subprocess.run(["taskkill", "-F", "-IM", "qemu-system-x86_64.exe"], capture_output=True)
+time.sleep(1)
+
+efi_bin = open("donor/iso/bootx64.efi", "rb").read()
+efi_sec = (len(efi_bin) + 511) // 512
+cfg = (b"set timeout=3\nset default=0\n"
+       b'menuentry "Portable Home OS (UEFI)" {\n'
+       b"  linux (,2)/boot/vmlinuz-virt "
+       b"root=UUID=d5ca4451-0959-4eba-960a-9b45b80b6e16 "
+       b"modules=sd-mod,usb-storage,ext4 quiet console=ttyS0,115200 console=tty0\n"
+       b"  initrd (,2)/boot/initramfs-virt\n}\n")
+cfg_sec = (len(cfg) + 511) // 512
+S, RS, SPF, DS = 2048, 32, 3151, 6334
+cl_count = 403266
+nxt = [2]
+def take(n=1):
+    c = nxt[0]; nxt[0] += n; return c
+root  = take(); efi_d = take(); grub_d = take()
+bootx = take(efi_sec); cfgc = take(cfg_sec)
+chains = [(root,1),(efi_d,1),(grub_d,1),(bootx,efi_sec),(cfgc,cfg_sec)]
+used = nxt[0] - 2
+DIR, FILE = 0x10, 0x20
+def de(name, attr, cl, size=0):
+    nb, _, eb = name.upper().partition(".")
+    n = nb.encode().ljust(8, b" ") + eb.encode().ljust(3, b" ")
+    return (n + bytes([attr]) + b"\x00" * 13
+            + ((cl >> 16) & 0xFFFF).to_bytes(2, "little")
+            + (cl & 0xFFFF).to_bytes(2, "little") + size.to_bytes(4, "little"))
+
+# ---- 2) single-pass build into p1 of the DISK image ----
+with open("output/alpine-ram.img", "r+b") as f:
+    f.seek(S * 512); f.write(b"\x00" * (409600 * 512))
+    bs = bytearray(512)
+    bs[0:3] = b"\xEB\x58\x90"; bs[3:11] = b"mkfs.fat "
+    bs[11:13] = struct.pack("<H", 512); bs[13] = 1
+    bs[14:16] = struct.pack("<H", RS); bs[16] = 2
+    bs[21] = 0xF8
+    bs[24:26] = struct.pack("<H", 0x3F)
+    bs[28:32] = struct.pack("<I", 409600); bs[32:36] = struct.pack("<I", S)
+    bs[36:40] = struct.pack("<I", SPF)
+    bs[44:48] = struct.pack("<I", root)
+    bs[48:50] = struct.pack("<H", 1); bs[50:52] = struct.pack("<H", 6)
+    bs[66] = 0x29; bs[67:71] = b"0123"
+    bs[71:82] = b"HOMEOS_ESP "[:11]
+    bs[82:90] = b"FAT32   "
+    bs[510:512] = b"\x55\xAA"
+    fi = bytearray(512)
+    fi[0:4] = struct.pack("<I", 0x41615252)
+    fi[480:484] = struct.pack("<I", cl_count - used)
+    fi[484:488] = struct.pack("<I", nxt[0])
+    fi[488:492] = struct.pack("<I", 0x61417272)
+    fi[510:512] = b"\x55\xAA"
+    def wsec(sec, data):
+        f.seek((S + sec) * 512); f.write(data)
+    wsec(0, bytes(bs)); wsec(1, bytes(fi))
+    wsec(6, bytes(bs)); wsec(7, bytes(fi))
+    fat = bytearray(SPF * 512)
+    def setf(cl, val): fat[cl*4:cl*4+4] = (val & 0x0FFFFFFF).to_bytes(4, "little")
+    setf(0, 0x0FFFFFF8); setf(1, 0x0FFFFFFF)
+    for st, n in chains:
+        for i in range(n):
+            setf(st + i, 0x0FFFFFF8 if i == n - 1 else st + i + 1)
+    wsec(RS, bytes(fat)); wsec(RS + SPF, bytes(fat))
+    def wcl(cl, data): wsec(DS + (cl - 2), data[:512].ljust(512, b"\x00"))
+    wcl(root,   b"HOMEOS_ESP " + b"\x08" + b"\x00"*20 + de("EFI", DIR, efi_d))
+    wcl(efi_d,  de(".", DIR, efi_d) + de("..", DIR, root) + de("BOOTX64.EFI", FILE, bootx, len(efi_bin)) + de("GRUB", DIR, grub_d))
+    wcl(grub_d, de(".", DIR, grub_d) + de("..", DIR, efi_d) + de("GRUB.CFG", FILE, cfgc, len(cfg)))
+    def wcl_multi(st, n, blob):
+        for i in range(n):
+            wsec(DS + (st + i - 2), blob[i*512:(i+1)*512])
+    wcl_multi(bootx, efi_sec, efi_bin)
+    wcl_multi(cfgc, cfg_sec, cfg)
+    f.flush(); os.fsync(f.fileno())
+print(f"built: used={used} bootx@{bootx}({efi_sec}s) cfg@{cfgc}")
+
+# ---- 3) read back from the disk image itself (not a side copy) ----
+def check():
+    with open("output/alpine-ram.img","rb") as f:
+        def rd(sec, n=512):
+            f.seek((S+sec)*512); return f.read(n)
+        b0 = rd(0)
+        assert b0[510:512] == b"\x55\xAA" and b0[82:88] == b"FAT32 ", "BPB bad"
+        rootc = struct.unpack("<I", b0[44:48])[0]
+        d = rd(DS + (rootc-2))
+        slots = []
+        for i in range(0, 512, 32):
+            e = d[i:i+32]
+            if e[0] == 0: break
+            slots.append(e[:11])
+        print("root:", slots)
+        d = rd(DS + (efi_d-2))
+        slots = []
+        for i in range(0, 512, 32):
+            e = d[i:i+32]
+            if e[0] == 0: break
+            slots.append(e[:11])
+        print("EFI :", slots)
+        head = rd(DS + (bootx-2), 2)
+        assert head == b"MZ", f"BOOTX64 at cluster {bootx}: {head!r}"
+check()
+
+# ---- 4) pyfatfs cross-check on an extracted copy ----
+with open("output/alpine-ram.img","rb") as f, open("output/esp-mkfs.img","wb") as g:
+    f.seek(S*512); g.write(f.read(409600*512))
+import sys
+sys.path.insert(0, r"C:\Users\Ganesh\AppData\Roaming\Python\Python314\site-packages")
+import types
+if "pkg_resources" not in sys.modules:
+    m = types.ModuleType("pkg_resources"); m.declare_namespace = lambda *a, **k: None
+    sys.modules["pkg_resources"] = m
+import warnings; warnings.filterwarnings("ignore")
+from pyfatfs.PyFat import PyFat
+def read(pf, entry):
+    buf = bytearray(); c = entry.get_cluster(); size = entry.filesize
+    while size > 0:
+        ch = pf.read_cluster_contents(c)[:size]; buf += ch; size -= len(ch)
+        nx = pf.fat[c]
+        if nx >= 0x0FFFFFF8: break
+        c = nx
+    return bytes(buf)
+pf = PyFat(); pf.open("output/esp-mkfs.img")
+r = pf.root_dir
+efi_e = r.get_entry("EFI/BOOTX64.EFI")
+assert read(pf, efi_e) == efi_bin, "pyfatfs BOOTX64 mismatch"
+cfg_e = r.get_entry("EFI/GRUB/GRUB.CFG")
+assert read(pf, cfg_e) == cfg, "pyfatfs GRUB.CFG mismatch"
+pf.close()
+print("pyfatfs: ESP mounts clean; BOOTX64.EFI + GRUB.CFG byte-identical")
+
+# ---- 5) boot q35+UEFI, file-sink evidence; let EDK2 find \EFI\BOOT\BOOTX64.EFI ----
+Q = r"C:\Program files\qemu\qemu-system-x86_64.exe"
+CODE = r"C:\Program files\qemu\share\edk2-i386-code.fd"
+VARSF = "boot/efivars/ovsec-fs.fd"
+LOGF = os.path.join(os.getcwd().replace("\\", "/"), "output", "fs-q35-uefi.log")
+shutil.copyfile(r"C:\Program files\qemu\share\edk2-i386-vars.fd", VARSF)
+try: os.remove(LOGF)
+except FileNotFoundError: pass
+LOGF_WIN = LOGF.replace("/", "\\")
+args = [Q, "-machine", "q35",
+        "-drive", f"if=pflash,format=raw,readonly=on,file={CODE}",
+        "-drive", f"if=pflash,format=raw,file={VARSF}",
+        "-drive", f"if=none,file=output/alpine-ram.img,id=disk0",
+        "-device", "ide-hd,bus=ide.1,unit=0,drive=disk0,bootindex=0",
+        "-m", "2048", "-smp", "2", "-accel", "tcg",
+        "-serial", f"file:{LOGF_WIN}",
+        "-monitor", "tcp:127.0.0.1:8888,server,nowait",
+        "-display", "none"]
+proc = subprocess.Popen(args)
+print("qemu pid", proc.pid)
+deadline = time.time() + 540
+verdict = "FAIL"
+while time.time() < deadline:
+    try:
+        with open(LOGF, errors="replace") as lf:
+            t = lf.read()
+    except FileNotFoundError:
+        time.sleep(3); continue
+    if "login:" in t:
+        verdict = "PASS"
+        break
+    if "grub>" in t or "Grub loading" in t or "error: " in t.lower():
+        pass  # keep reading; GRUB diagnostics may be followed by more
+    time.sleep(3)
+with open(LOGF, errors="replace") as lf:
+    tail = lf.read()[-3500:]
+print(f"=== verdict for q35-uefi (file-sink evidence): {verdict} ===")
+print(tail)
+subprocess.run(["taskkill", "-F", "-PID", str(proc.pid)], capture_output=True)
+with open("output/matrix-results.txt", "a") as rf:
+    rf.write(f"\n=== verdict for q35-uefi (file-sink evidence, clean inject) ===\n{verdict}\n")

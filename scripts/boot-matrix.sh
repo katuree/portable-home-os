@@ -17,7 +17,7 @@ LOG="$ROOT/output/matrix-$COMBO.log"
 
 VARS="$ROOT/boot/efivars/ovsec-boot.fd"
 mkdir -p "$ROOT/boot/efivars"
-[ -f "$VARS" ] || cp -f "$QEMU_DIR/share/edk2-i386-vars.fd" "$VARS"
+cp -f "$ROOT/boot/efivars/edk2-i386-vars.fd" "$VARS"
 
 case "$COMBO" in
   q35-bios) M=(-machine q35 -drive if=none,file="$DISK",id=disk0 -device ide-hd,bus=ide.0,unit=0,drive=disk0,bootindex=0) ;;
@@ -34,7 +34,9 @@ rm -f "$LOG"
   -netdev user,id=n0 -device virtio-net-pci,netdev=n0 \
   -chardev socket,id=s0,host=127.0.0.1,port=5555,server=on,wait=off,logfile="$LOG" \
   -serial chardev:s0 \
+  -serial stdio \
   -monitor tcp:127.0.0.1:8888,server,nowait \
+  -no-reboot \
   -display none &
 QPID=$!
 echo "QEMU_BG_PID=$QPID combo=$COMBO log=$LOG"

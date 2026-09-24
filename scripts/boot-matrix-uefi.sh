@@ -17,7 +17,7 @@ LOG="$ROOT/output/matrix-$COMBO-alt.log"
 
 VARS="$ROOT/boot/efivars/ovsec-boot.fd"
 mkdir -p "$ROOT/boot/efivars"
-[ -f "$VARS" ] || cp -f "$QEMU_DIR/share/edk2-i386-vars.fd" "$VARS"
+cp -f "$ROOT/boot/efivars/edk2-i386-vars.fd" "$VARS"
 
 case "$COMBO" in
   q35-bios) M=(-machine q35 -drive if=none,file="$DISK",id=disk0 -device ide-hd,bus=ide.0,unit=0,drive=disk0,bootindex=0) ;;

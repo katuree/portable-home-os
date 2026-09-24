@@ -11,7 +11,7 @@ LOG="$ROOT/output/vm-uefi.log"
 VARS="$ROOT/boot/efivars/ovsec-run.fd"
 rm -f "$LOG" "$VARS"
 mkdir -p "$ROOT/boot/efivars"
-cp -f "$ROOT/boot/efivars/ovsec.fd" "$VARS" 2>/dev/null || cp -f "$QEMU_DIR/share/edk2-i386-vars.fd" "$VARS"
+cp -f "$ROOT/boot/efivars/edk2-i386-vars.fd" "$VARS"
 "$QEMU" \
   -machine q35 -accel tcg -m 2048 -smp 2 \
   -drive if=pflash,format=raw,readonly=on,file="$QEMU_DIR/share/edk2-x86_64-code.fd" \
