@@ -1,0 +1,10 @@
+#!/sbin/openrc-run
+description="Tailscale daemon"
+command="/usr/bin/tailscaled"
+command_args="--state=/var/lib/tailscale/tailscaled.state"
+command_background=true
+pidfile="/run/tailscaled.pid"
+depend() {
+ need net
+ after networking
+}

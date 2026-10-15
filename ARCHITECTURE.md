@@ -74,7 +74,8 @@ What lives where (must-know answers):
 - **Reachability probe:** `ping` + TCP probe of the home PC's Tailscale IP:port; retry every 10s forever, never fatal.
 - **Remote desktop:** FreeRDP `xfreerdp` → full-screen to `HOME_PC_ADDRESS:3389` over Tailscale. Credentials via FreeRDP `pass:` from a protected file read at runtime (never in the image), NLA on, TLS verification on. Reconnect loop with delay (`RECONNECT_DELAY=5`), crash-restart with exponential backoff (max 60s) to avoid tight loops.
 - **Status UI:** framebuffer console UI (`homeos-ui`, a tiny C/shell+fb or Weston-free direct-fb renderer) drawn during connect phases; once xfreerdp grabs the screen it *is* the desktop. Recovery: GRUB entry + runtime hotkey documented in README.
-- **Recovery:** boot param `homeos.recovery=1` (GRUB menu option, press `e` or pick entry 2) → drops to local shell with all diagnostics (`homeos-status`, `homeos-log`).
+| **Recovery:** boot param `homeos.recovery=1` (GRUB menu option, press `e` or pick entry 2) → drops to local shell with all diagnostics (`homeos-status`, `homeos-log`).
+| **homeos-mount.sh behavior:** mounts the FIRST FAT32 partition containing `homeos.conf` (checks `/dev/sdb1`, `/dev/sdc1`, `/dev/sda1`, `/dev/vda1`, `/dev/mmcblk0p1` in order). On a single-disk boot (USB stick = `/dev/sda`), this mounts the ESP (`/dev/sda1`). Config files (`tailscale.key`, `rdp.creds`, `truenas_key`, `system-connections/`) live on the ESP root. The ESP is partition 1 of the image — it's not a separate physical partition.
 
 ## 5. State machine (runs in `/usr/bin/homeos-init`, supervised)
 
@@ -129,14 +130,119 @@ All exact commands get recorded in BUILD.md as they execute (deliverable 14).
 
 | Phase | Gate test | Status |
 |---|---|---|
-| 1 Architecture | This doc | ✅ this commit |
-| 2 Minimal bootable Alpine ISO in QEMU | boots to login in QEMU | pending |
-| 3 RAM-root (squashfs→tmpfs) | `df /` shows tmpfs; USB untouched after boot | pending |
-| 4 Network | DHCP in QEMU; retry loop exercised | pending |
-| 5 Tailscale | device visible in tailnet from QEMU VM | pending |
-| 6 FreeRDP | session to home PC via tailnet IP | pending |
-| 7 State machine/reconnect | kill rdp → auto reconnect observed | pending |
-| 8 Status UI | screenshot from QEMU | pending |
-| 9 QEMU full matrix | TEST 2–5 logs | pending |
-| 10 Physical USB | TEST 6–7 (incl. USB-removal test) — **requires physical hardware** | pending |
-| 11 Optimization | measured size/boot/RAM table in TESTING.md | pending |
+|| 1 Architecture | this doc | ✅ this commit |
+|| 2 Minimal bootable Alpine ISO in QEMU | boots to login in QEMU | pending |
+|| 3 RAM-root (squashfs→tmpfs) | `df /` shows tmpfs; USB untouched after boot | pending |
+|| 4 Network | DHCP in QEMU; retry loop exercised | pending |
+|| 5 Tailscale | device visible in tailnet from QEMU VM | pending |
+|| 6 FreeRDP | session to home PC via tailnet IP | pending |
+|| 7 State machine/reconnect | kill rdp → auto reconnect observed | pending |
+|| 8 Status UI | screenshot from QEMU | pending |
+|| 9 QEMU full matrix | TEST 2–5 logs | pending |
+|| 10 Physical USB | TEST 6–7 (incl. USB-removal test) — **requires physical hardware** | pending |
+|| 11 Optimization | measured size/boot/RAM table in TESTING.md | pending |
+
+## 10b. Stage 50 — Integration into the image (2026-09-28)
+
+HomeOS software crossed the integration boundary: binaries, OpenRC services, and config are now **inside** the running image, not just on the build host.
+
+### What Stage 50 delivered
+- **7 binaries** installed to `/usr/bin/`: `homeos-init`, `homeos-mount`, `homeos-net`, `homeos-rdp`, `homeos-statusd`, `homeos-wol`, `homeos-esp-repair`
+- **3 OpenRC service scripts** in `/etc/init.d/`: `homeos-init`, `homeos-rdp`, `homeos-statusd`
+- **Default config** at `/etc/homeos/homeos.conf` (deployment values, not secrets)
+- **OpenRC enablement**: all three services registered in `default` runlevel
+
+### Packages verified
+| Package | Binary | Version | Status |
+|---|---|---|---|
+| FreeRDP | `/usr/bin/xfreerdp` | 3.31.0 | ✅ |
+| NetworkManager | `/usr/bin/nmcli` | 1.52.2 | ✅ |
+| Tailscale | `/usr/bin/tailscale` | 1.98.10 | ✅ |
+
+### Configuration boundary (Stage 50D)
+The image does **not** contain:
+- `tailscale.key` (→ USB config)
+- `rdp.creds` (→ USB config)
+- `system-connections/` (→ USB config)
+- `truenas_key` (→ USB config)
+
+All deployment-specific secrets remain on the configuration USB.
+
+### Image state (Stage 50E)
+- Image: `output/alpine-ram.img` (1,677,721,600 bytes) — intact
+- All golden images preserved
+- VM shut down cleanly via `poweroff`
+
+## 10c. Stage 50+ — Integrated-image boot test (2026-09-28)
+
+Purpose: Prove the software baked into `alpine-ram.img` survives the boot transition and executes from the image itself, without any development overlay push.
+
+### Boot chain verified
+UEFI (OVMF) → GRUB → kernel 6.18.53-virt → initramfs → ext4 root → OpenRC → HomeOS services
+
+### State machine execution from image
+
+| State          | Expected                          | Result |
+| -------------- | --------------------------------- | ------ |
+| BOOT           | homeos-init starts                | ✅ Ran (PID 1884) |
+| NETWORK        | DHCP + network available          | ✅ `eth0 via udhcpc` |
+| VPN            | Tailscale starts                  | ⏳ **NeedsLogin** — correct, no auth key in image (USB-only) |
+| HOME_PC_CHECK  | Target PC checked                 | ⏳ Not reached (VPN not connected) |
+| REMOTE_DESKTOP | xfreerdp launched/attempted       | ⏳ Not reached (VPN not connected) |
+
+### Key findings
+- homeos-init started from `/usr/bin/homeos-init` in the image ✅
+- homeos-rdp started from `/usr/bin/homeos-rdp` in the image ✅
+- NetworkManager running, DHCP via `udhcpc` on `eth0` ✅
+- Tailscale daemon (`tailscaled`) needs an `authkey` to connect to the tailnet
+  - Without the USB config partition, `tailscale up` reaches `NeedsLogin` state
+  - This is **correct behavior** — the auth key is USB-only
+- The state machine correctly stopped at VPN_CONNECTING because no auth key was available
+- **This does NOT mean integration failed** — the software ran, attempted VPN, and stopped at the correct security boundary
+
+### Tailscale service fix
+Alpine's tailscale package installs:
+- Binary: `/usr/bin/tailscale` (symlink → `/usr/sbin/tailscaled`)
+- Daemon: `/usr/sbin/tailscaled` (NOT in `/usr/bin/`)
+- **Missing**: No OpenRC init script, no symlink for `tailscaled`
+
+Fix applied (in `stage50-integrate.sh` updated v2):
+1. Created `services/tailscaled.openrc` init script
+2. Added `ln -sf /usr/sbin/tailscaled /usr/bin/tailscaled`
+3. Added `apk add iptables` (needed by tailscaled for firewall rules)
+4. Added `rc-update add tailscaled default`
+
+### Image integrity
+- `output/alpine-ram.img`: 1,677,721,600 bytes — intact
+- Golden images preserved: `stage22-golden-efi`, `stage32-golden`
+- QEMU stopped cleanly
+
+## 10d. Stage 51 — Physical USB build plan (draft)
+
+Full details in `output/STAGE51-PLAN.md`.
+
+### USB layout (2 partitions)
+```
+HP v100w (8 GB)
+├── p1: ESP (160 MB, FAT32, type 0xEF)
+│   ├── GRUB boot files + kernel + initramfs
+│   ├── image/homeos.sqhs (squashfs rootfs)
+│   └── config files (homeos.conf, tailscale.key, rdp.creds, etc.)
+└── p2: ext4 root (1.5 GB, Linux type 0x83)
+    └── HomeOS image (from alpine-ram.img p2)
+```
+
+### Key change in Stage 51
+- `homeos-mount.sh` updated: now verifies FAT32 type via `blkid` and checks
+  for `homeos.conf` before mounting, distinguishing the ESP from other FAT
+  partitions. Config files live on the ESP (p1) alongside GRUB boot files.
+
+### Stages 51A–51G
+Commands are documented and ready but **not executed** — waiting for confirmation
+before writing anything to the physical HP v100w stick.
+
+### Services fix from Stage 50 (baked into image)
+- `services/tailscaled.openrc` — new OpenRC init script
+- `ln -sf /usr/sbin/tailscaled /usr/bin/tailscaled` — Alpine compatibility
+- `apk add iptables` — needed by tailscaled firewall
+- `rc-update add tailscaled default` — enabled in default runlevel

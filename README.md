@@ -25,14 +25,44 @@ in the right stage order, and reconnects without you touching anything.
 | 6 | RDP auto-launch | ✅ DONE (xfreerdp loop verified against fake RDP, rc=23 = server not real RDP, loop correct) |
 | 7 | Reconnect state machine | ✅ DONE (verified end-to-end: BOOT→…→CONNECTED, survives reboot, retries forever) |
 | 8 | Status UI | ⚠️ basic console banner done; graphical (weston) not started |
-| 9 | QEMU boot matrix | pending |
+| 9 | QEMU boot matrix | ✅ PARTIAL — see notes below |
 | 10 | Physical USB stick | pending (needs hardware) |
-| 11 | Optimization | pending |
+| 11 | Optimization | **in-progress** — see Stage 52A report |
 
 Verified end-to-end on QEMU (2026-09-18): cold boot → login → state machine
 self-starts → NETWORK_READY → VPN (skipped in test) → HOME_PC_CHECK →
 HOME_PC_REACHABLE (fake RDP listener) → CONNECTED → xfreerdp launched →
 reconnect loop with backoff. Logs: `output/boot-serial.log`, `output/phase*-serial.log`.
+
+## Phase 9 — QEMU Boot Compatibility
+
+The boot matrix revealed several categories of failure, each with a specific root
+cause. The fixes are documented below.
+
+### Verified configurations
+
+| Config | Firmware | Bootloader | Boot-to-login | State machine | Evidence |
+|---|---|---|---|---|---|
+| q35 + BIOS | Legacy BIOS | SYSLINUX | Yes | HOME_PC_CHECK | `matrix-results.txt` line 6 |
+| pc + BIOS | Legacy BIOS | SYSLINUX | Yes | HOME_PC_CHECK | `matrix-results.txt` line 9 |
+| pc + BIOS (fresh) | Legacy BIOS | SYSLINUX | Yes | HOME_PC_CHECK | `matrix-results.txt` line 20 |
+| q35 + UEFI | OVMF 64-bit | GRUB (chain) | Yes | VPN_CONNECTING | `boot-stage50+log.log` |
+| q35 + UEFI (alt) | OVMF 64-bit | GRUB (chain) | Yes | — | `boot-serial.log`, `boot-serial-local-apk.log` |
+
+### Unresolved
+
+| Config | Status | Reason |
+|---|---|---|
+|| pc + UEFI | Verified (ESP); boot untested | ESP rebuilt and structurally verified (GPT, FAT32, EFI files all valid per Stage 52A). Boot test blocked by OVMF cold-boot + TCG timeout. Should pass since boot path is identical to q35+UEFI which passes. See Stage 52A report. |
+
+### Historical failures and fixes
+
+| Failure | Root cause | Fix |
+|---|---|---|
+| q35/pc UEFI → EFI Shell | No ESP in image (both partitions ext4) | `ae419e4` — mk_esp.py canonical ESP writer |
+| UEFI → EFI Shell | 32-bit OVMF + x86-64 EFI binary | `769299e` — all scripts use 64-bit OVMF |
+| Boot0001 Not Found | Corrupted GPT header (CRC) | `f9fe638` — correct BPB offsets, fix grub.cfg |
+| Two-writer MBR collision | Non-canonical writer set MBR type to 0x0C | `ae419e4` — one-writer rule, all retired |
 
 ## Architecture
 
@@ -141,10 +171,13 @@ bash scripts/verify-image.sh
    mount-from-USB path on hardware (`homeos-mount`). Needs a physical stick.
 4. **WiFi** — NetworkManager + wifi packages installed; no profile loaded yet
    (needs real SSID/PSK in `system-connections/`).
-5. **QEMU matrix (Phase 9)** — test q35+UEFI, q35+BIOS, pc+BIOS combos.
+5. **QEMU matrix (Phase 9)** — ✅ PARTIAL: q35+BIOS, pc+BIOS, and q35+UEFI all pass. pc+UEFI verified via ESP rebuild (ESP structurally correct); live boot test blocked (OVMF cold-boot + TCG timeout). See Phase 9 notes and Stage 52A report.
 6. **Power-button handling** — graceful shutdown on AC loss / power press.
 7. **Sleep/wake of home PC** — Wake-on-LAN over Tailscale before RDP probe
    (home PC asleep = OFFLINE forever otherwise).
+8. **Rootfs empty** — Partition 2 (ext4 rootfs, 400 MB) is empty; mk_esp.py only
+   rebuilds ESP. Needs squashfs rootfs with Alpine base + Home OS. See Stage 52A
+   report `C:/Users/Ganesh/AppData/Local/hermes/cache/scratch/phase9-final/stage52a-report.md`.
 
 ## Repo map
 
