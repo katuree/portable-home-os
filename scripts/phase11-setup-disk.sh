@@ -111,14 +111,29 @@ for i in range(90):
         if "localhost login:" in out:
             print(">>> Login prompt found, logging in as root...")
             s.sendall(b"root\r")
-            time.sleep(1)
+            time.sleep(2)
             out2 = drain(s, 3.0, 1.0)
             if out2.strip():
                 sys.stdout.write(out2)
-            if "root" in out2 and "#" in out2:
+            # Alpine live ISO: sending "root" as username gives a root shell
+            # (no password prompt on live ISO). Also handle the case where
+            # it shows "localhost login:" again (empty password accepted).
+            if "#" in out2:
                 print(">>> Login successful, root shell ready!")
                 prompt_found = True
                 break
+            # If still at login prompt, Alpine accepts empty password on live ISO
+            if "localhost login:" in out2 or "localhost" in out2:
+                print(">>> Sending empty password for live ISO...")
+                s.sendall(b"\r")
+                time.sleep(2)
+                out3 = drain(s, 3.0, 1.0)
+                if out3.strip():
+                    sys.stdout.write(out3)
+                if "#" in out3:
+                    print(">>> Login successful via empty password!")
+                    prompt_found = True
+                    break
     time.sleep(1)
 
 if not prompt_found:
@@ -208,6 +223,42 @@ if "not found" in out2.lower():
 print("\n=== Getting UUIDs ===")
 out = send(s, "blkid /dev/sda1 /dev/sda2", wait=10, settle=3)
 print(out)
+
+# Fix /etc/fstab ESP UUID — setup-disk may write a stale UUID for the ESP
+print("\n=== Fixing /etc/fstab ESP UUID ===")
+esp_uuid_out = send(
+    s,
+    "blkid -s UUID -o value /dev/sda1",
+    wait=10,
+    settle=3,
+)
+esp_uuid = esp_uuid_out.strip().splitlines()[-1].strip()
+
+if not esp_uuid:
+    raise RuntimeError("Could not determine ESP UUID from /dev/sda1")
+
+print(f"ESP UUID: {esp_uuid}")
+
+fix_cmd = (
+    "if grep -qE '^[[:space:]]*UUID=.*[[:space:]]+/boot/efi[[:space:]]' /etc/fstab; "
+    "then "
+    f"sed -i -E 's|^[[:space:]]*UUID=[^[:space:]]+[[:space:]]+/boot/efi[[:space:]].*$|"
+    f"UUID={esp_uuid} /boot/efi vfat noatime 0 2|' /etc/fstab; "
+    "else "
+    f"echo 'UUID={esp_uuid} /boot/efi vfat noatime 0 2' >> /etc/fstab; "
+    "fi"
+)
+
+fix_out = send(s, fix_cmd, wait=10, settle=3)
+print(f"fstab fix: {fix_out}")
+
+verify_fstab = send(
+    s,
+    "grep -n '/boot/efi' /etc/fstab",
+    wait=10,
+    settle=3,
+)
+print(f"fstab ESP entry: {verify_fstab}")
 
 # Shutdown (with error handling)
 print("\n=== Shutting down ===")

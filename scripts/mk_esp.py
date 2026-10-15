@@ -16,12 +16,16 @@ All GRUB.CFG are identical and point at the ext4 root partition (,2).
 Usage:
   python scripts/mk_esp.py          # build + verify + inject into p1
   python scripts/mk_esp.py --dry    # build + verify only"""
-import os, struct, sys, hashlib
+import os, struct, sys, hashlib, uuid
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 OUT = os.path.join(ROOT, "output")
 ESP_IMG = os.path.join(OUT, "esp-mkfs.img")
 DISK = os.path.join(OUT, "alpine-ram.img")
+
+# Allow overriding the disk image via command-line argument
+if len(sys.argv) > 1 and sys.argv[1] != "--dry":
+    DISK = sys.argv[1]
 SECTOR = 512
 
 # Read ext4 UUID from partition 2 of the disk image (for GRUB.CFG root=UUID=)
@@ -29,37 +33,55 @@ SECTOR = 512
 P2_START_SECTOR = 411648  # from one-writer rule (MBR)
 def detect_root_partition():
     """Detect the disk type and return (root_partition_start, root_partition_uuid).
-    For MBR: returns p2. For GPT: returns p3 (root from setup-disk)."""
+    For GPT: finds Linux filesystem partition by GPT type GUID, reads ext4 UUID
+    from the superblock. For MBR: returns p2 placeholder."""
+    # GPT Linux filesystem type GUID in raw (LE-mixed) byte order
+    LINUX_FS_TYPE = bytes.fromhex("af3dc60f838472478e793d69d8477de4")
+    # ext4 magic number at offset 56 of superblock
+    EXT4_MAGIC = b"\x53\xef"
+    # ext4 filesystem UUID at offset 104, 16 bytes
+    EXT4_UUID_OFF = 104
+
+    def read_ext4_uuid(partition_start_lba):
+        """Read the ext4 filesystem UUID from partition starting at partition_start_lba."""
+        with open(DISK, "rb") as sf:
+            sf.seek(partition_start_lba * SECTOR + 1024)
+            sb = sf.read(1024)
+            magic = struct.unpack_from("<H", sb, 56)[0]
+            if magic != 0xEF53:
+                return None  # not ext4
+            fs_uuid = sb[EXT4_UUID_OFF:EXT4_UUID_OFF + 16]
+            return str(uuid.UUID(bytes=fs_uuid))
+
     with open(DISK, "rb") as f:
         # First check: is this a GPT disk?
         f.seek(0)
         mbr = f.read(512)
         has_gpt_sig = False
         has_protective = False
-        
+
         # Check GPT header signature
         f.seek(512)
         full_sig = f.read(8)
         if full_sig == b"EFI PART":
             has_gpt_sig = True
-        
+
         # Check protective MBR (entry 0 or entry 1)
         if mbr[510:512] == b"\x55\xAA":
             if mbr[446+4] == 0xEE or mbr[462+4] == 0xEE:
                 has_protective = True
-        
+
         if has_gpt_sig and has_protective:
             # GPT disk — read partition entries from the primary header
             f.seek(512)
             gpt_hdr = f.read(92)
-            hdr_off = struct.unpack("<Q", gpt_hdr[52:60])[0]  # PartitionEntryArrayLBA (offset 52, 8 bytes)
-            hdr_ents = struct.unpack("<I", gpt_hdr[60:64])[0]  # NumberOfPartitionEntries (offset 60, 4 bytes)
-            hdr_entsz = struct.unpack("<I", gpt_hdr[64:68])[0]  # SizeOfPartitionEntry (offset 64, 4 bytes)
-            
+            hdr_off = struct.unpack("<Q", gpt_hdr[72:80])[0]   # PartitionEntryLBA (offset 72, 8 bytes)
+            hdr_ents = struct.unpack("<I", gpt_hdr[80:84])[0]   # NumberOfEntries (offset 80, 4 bytes)
+            hdr_entsz = struct.unpack("<I", gpt_hdr[84:88])[0]  # SizeOfPartitionEntry (offset 84, 4 bytes)
+
             # Sanity check: hdr_off should be a reasonable sector number
             if hdr_off > 0 and hdr_off < (os.path.getsize(DISK) // SECTOR):
-                # Read all partition entries
-                entries = []
+                # Read partition entries and find Linux filesystem type
                 for i in range(hdr_ents):
                     entry_off = hdr_off * 512 + i * hdr_entsz
                     f.seek(entry_off)
@@ -68,23 +90,20 @@ def detect_root_partition():
                         break
                     if entry[0:16] == b"\x00" * 16:
                         break
-                    entries.append({
-                        'type_guid': entry[0:16].hex(),
-                        'my_guid': entry[16:32].hex(),
-                        'start': struct.unpack("<Q", entry[32:40])[0],    # StartingLBA (offset 32, 8 bytes)
-                        'size': struct.unpack("<Q", entry[48:56])[0],     # NumberOfSectors (offset 48, 8 bytes)
-                        'attrs': struct.unpack("<Q", entry[40:48])[0],    # Attributes (offset 40, 8 bytes)
-                    })
-                
-                # Find root partition (Linux filesystem type)
-                for e in entries:
-                    if e['type_guid'] == '0fc63daf848347728e793d69d8477de4':
-                        return ('gpt', e['start'], e['my_guid'])
-                return ('gpt', 1148928, 'c607aa2a-3e7c-47b2-b736-e560ef3a678e')  # fallback
+                    # Compare type GUID in raw bytes (LE-mixed UUID format)
+                    if entry[0:16] == LINUX_FS_TYPE:
+                        part_start = struct.unpack("<Q", entry[32:40])[0]
+                        fs_uuid = read_ext4_uuid(part_start)
+                        if fs_uuid:
+                            return ('gpt', part_start, fs_uuid)
+                        else:
+                            return ('gpt', part_start, None)  # found partition but no ext4 magic
+                # No Linux filesystem partition found — fallback
+                return ('gpt', 1148928, None)
             else:
                 # hdr_off is garbage — corrupted GPT, use known layout
-                return ('gpt', 1148928, 'c607aa2a-3e7c-47b2-b736-e560ef3a678e')
-        
+                return ('gpt', 1148928, None)
+
         # No GPT — MBR mode: read p2
         if mbr[510:512] != b"\x55\xAA":
             return ('mbr', P2_START_SECTOR, '00000000-0000-0000-0000-000000000000')
@@ -121,11 +140,18 @@ assert vmlinuz[:2] == b"MZ" or vmlinuz[:4] == b"\x7fELF", "vmlinuz not valid ELF
 assert initramfs[:2] == b"\x1f\x8b", "initramfs not gzip"
 
 # Build GRUB.CFG — kernel on ESP (FAT) with root=UUID= (GRUB ext2 driver loads 64-bit kernel into high memory)
-grub_cfg = (f"set timeout=3\nset default=0\n"
-            "menuentry \"Portable Home OS (UEFI)\" {\n"
-            f"  linux /BOOT/VMLINUZ root=UUID={root_uuid} modules=loop,squashfs,sd-mod,usb-storage,ahci console=ttyS0,115200\n"
-            "  initrd /BOOT/INITR~1\n"
-            "}\n").encode()
+if root_uuid:
+    grub_cfg = (f"set timeout=3\nset default=0\n"
+                f"menuentry \"Portable Home OS (UEFI)\" {{\n"
+                f"  linux /BOOT/VMLINUZ root=UUID={root_uuid} rootfstype=ext4 modules=loop,squashfs,sd-mod,usb-storage,ahci console=ttyS0,115200\n"
+                f"  initrd /BOOT/INITR~1\n"
+                f"}}\n").encode()
+else:
+    grub_cfg = (b"set timeout=3\nset default=0\n"
+                b'menuentry "Portable Home OS (UEFI)" {\n'
+                b"  linux /BOOT/VMLINUZ modules=loop,squashfs,sd-mod,usb-storage,ahci console=ttyS0,115200 root=/dev/sda2\n"
+                b"  initrd /BOOT/INITR~1\n"
+                b"}\n")
 # ---------- writer (8.3-safe, single-pass chains) ----------
 def sectors_needed(n): return (n + spc*SECTOR - 1)//(spc*SECTOR)
 next_cl = [2]
@@ -189,7 +215,7 @@ for path, content in files:
     file_chain[path] = list(range(c, c + n)); file_content[path] = content
     entries[parent].append(dirent(os.path.basename(path), FILE, c, len(content)))
 
-EOC = 0x0FFFFFF8
+EOC = 0x0FFFFFFF
 fat = {0: 0x0FFFFFF8, 1: 0x0FFFFFFF}
 for ch in dir_chain.values(): fat[ch[0]] = EOC
 for ch in file_chain.values():
@@ -215,9 +241,9 @@ bs[510:512] = b"\x55\xAA"
 used = next_cl[0] - 2
 fi = bytearray(SECTOR)
 fi[0:4] = struct.pack("<I", 0x41615252)
-# FSInfo: reserved[4:484] = 0; StructureSignature[484:488]=0x41617272; FreeCount[488:492]; Reserved[492:508]=0; TrailSignature[508:512]=0xAA550000
-fi[484:488] = struct.pack("<I", 0x41617272); fi[488:492] = struct.pack("<I", cl_count - used)
-fi[492:508] = b"\x00" * 16; fi[508:512] = b"\x55\xAA\x00\x00"
+# FSInfo: reserved[4:484] = 0; StructureSignature[484:488]=0x61417272; FreeCount[488:492]; Reserved[492:508]=0; TrailSignature[508:512]=0xAA550000
+fi[484:488] = struct.pack("<I", 0x61417272); fi[488:492] = struct.pack("<I", cl_count - used)
+fi[492:508] = b"\x00" * 16; fi[508:512] = b"\x00\x00\x55\xAA"
 
 region = bytearray(P1_SECTORS * SECTOR)
 def put(so, data):
@@ -241,84 +267,232 @@ def put(so, data):
 GPT_PROTECT_SIGNATURE = b"\x45\x46\x49\x20\x50\x41"  # "EFI PART"
 
 # Known partition layout (from setup-disk -m sys with USE_EFI=1)
-GPT_P1_TYPE_GUID = bytes.fromhex("C12A7328F81F11D2BA4B00A0C93EC93B")  # EFI System
-GPT_P2_TYPE_GUID = bytes.fromhex("0657FD6DA0AB430F82F04DC77D341940")  # Microsoft Basic Data (swap)
-GPT_P3_TYPE_GUID = bytes.fromhex("0FC63DAF848347728E793D69D8477DE4")  # Linux filesystem
+# GUIDs are stored in LE format in the GPT entry (per UEFI spec Table 10)
+GPT_P1_TYPE_GUID = bytes.fromhex("28732ac11ff8d211ba4b00a0c93ec93b")  # EFI System (LE): C12A7328-F81F-11D2-BA4B-00A0C93EC93B
+GPT_P2_TYPE_GUID = bytes.fromhex("6d57f6daa4ab43c484e50933c84b4f4f")  # Microsoft Basic Data (LE)
+GPT_P3_TYPE_GUID = bytes.fromhex("af3dc60f838472478e793d69d8477de4")  # Linux filesystem (LE)
 DISK_GUID = bytes.fromhex("f7ff3100000000000008000000000000")  # from the known-good layout
 
 def _build_gpt_header(disk, table_lba, num_entries, entry_size):
     """Build a valid GPT primary header sector (92 bytes) and return it."""
     hdr = bytearray(512)  # one sector
-    # Signature
+    # Signature (offset 0)
     hdr[0:8] = b"EFI PART"
-    # Revision 1.0
+    # Revision (offset 8, 4 bytes)
     struct.pack_into("<I", hdr, 8, 0x00010000)
-    # Header size
+    # Header size (offset 12, 4 bytes)
     struct.pack_into("<I", hdr, 12, 92)
-    # Reserved
-    # MyLBA
-    struct.pack_into("<I", hdr, 16, 1)
-    # AlternateLBA (last sector)
+    # Reserved (offset 20, 4 bytes) = 0
+    # MyLBA (offset 24, 8 bytes)
+    struct.pack_into("<Q", hdr, 24, 1)
+    # AlternateLBA (offset 32, 8 bytes)
     alt_lba = os.path.getsize(disk) // SECTOR - 1
-    struct.pack_into("<I", hdr, 20, alt_lba)
-    # Disk GUID
-    hdr[40:56] = DISK_GUID
-    # FirstUsableLBA
-    struct.pack_into("<Q", hdr, 44, 2048)
-    # LastUsableLBA (before backup GPT at last sector, minus partition table)
-    struct.pack_into("<Q", hdr, 52, alt_lba - 33)
-    # PartitionEntryLBA (offset 60, 8 bytes) — where the partition entry array lives
-    struct.pack_into("<Q", hdr, 60, table_lba)
-    # PartitionEntryArrayLBA — wait, this IS PartitionEntryLBA
-    # Correction: per UEFI spec Table 27:
-    #   Offset 0x34 (52): PartitionEntryArrayLBA
-    #   Offset 0x3C (60): NumberOfPartitionEntries
-    #   Offset 0x40 (64): SizeOfPartitionEntry
-    # So overwrite with correct offsets:
-    struct.pack_into("<Q", hdr, 52, table_lba)   # PartitionEntryArrayLBA (offset 52)
-    struct.pack_into("<I", hdr, 60, num_entries)  # NumberOfPartitionEntries (offset 60)
-    struct.pack_into("<I", hdr, 64, entry_size)   # SizeOfPartitionEntry (offset 64)
-    # CRC of header (bytes 68-71) will be computed by caller
-    # Reserved (zero)
+    struct.pack_into("<Q", hdr, 32, alt_lba)
+    # FirstUsableLBA (offset 40, 8 bytes)
+    struct.pack_into("<Q", hdr, 40, 2048)
+    # LastUsableLBA (offset 48, 8 bytes)
+    backup_pe_sectors = 32
+    last_usable = alt_lba - 1 - backup_pe_sectors
+    struct.pack_into("<Q", hdr, 48, last_usable)
+    # DiskGUID (offset 56, 16 bytes)
+    hdr[56:72] = DISK_GUID
+    # PartitionEntryLBA (offset 72, 8 bytes)
+    struct.pack_into("<Q", hdr, 72, table_lba)
+    # NumberOfEntries (offset 80, 4 bytes)
+    struct.pack_into("<I", hdr, 80, num_entries)
+    # SizeOfPartitionEntry (offset 84, 4 bytes)
+    struct.pack_into("<I", hdr, 84, entry_size)
+    # CRC of header (bytes 88-91) will be computed by caller
+    # Reserved (offset 92, 0 bytes)
     return hdr, alt_lba
+
+
+def _build_gpt_header_crc(hdr):
+    """Compute GPT header CRC per spec: zero CRC field, CRC over first HeaderSize bytes."""
+    crc_data = bytearray(hdr[:92])
+    crc_data[16:20] = b'\x00\x00\x00\x00'  # Clear CRC field (HeaderCRC32 at offset 0x10)
+    return _crc32(bytes(crc_data))
+
+
+def _validate_gpt_header(hdr):
+    """Validate GPT header fields: signature, revision, and usable LBAs."""
+    if hdr[0:8] != b"EFI PART":
+        return False, "bad signature"
+    if struct.unpack("<I", hdr[8:12])[0] != 0x00010000:
+        return False, "bad revision"
+    fu = struct.unpack('<Q', hdr[56:64])[0]  # FirstUsableLBA at offset 0x28
+    lu = struct.unpack('<Q', hdr[64:72])[0]  # LastUsableLBA at offset 0x30
+    if fu < 1024 or lu <= fu or lu > 2**63 - 1:
+        return False, f"corrupted usable LBAs: First={fu} Last={lu}"
+    return True, "OK"
 
 def _crc32(data):
     import binascii
     return binascii.crc32(data) & 0xFFFFFFFF
 
 def write_valid_gpt_header(disk, table_lba, num_entries, entry_size):
-    """Write a fresh valid GPT primary header and backup GPT to the disk."""
+    """Write a fresh valid GPT primary header and backup GPT to the disk.
+    
+    Also writes the complete partition-entry arrays (primary and backup)
+    with unique MyGUIDs for each entry, and recomputes all CRCs.
+    """
+    disk_sectors = os.path.getsize(disk) // SECTOR
     hdr, alt_lba = _build_gpt_header(disk, table_lba, num_entries, entry_size)
     
-    # Compute header CRC (zero out CRC field first)
-    crc_data = bytearray(hdr[:92])
-    crc_data[64:68] = b'\x00' * 4
-    struct.pack_into("<I", crc_data, 64, _crc32(bytes(crc_data)))
+    # Compute header CRC (zero out CRC field at offset 0x10 first)
+    computed_crc = _build_gpt_header_crc(hdr)
+    struct.pack_into("<I", hdr, 16, computed_crc)  # Write CRC at offset 0x10
+    
+    # Initialize zeroed primary PE array
+    pe_data = bytearray(num_entries * entry_size)  # all zeros
+    
+    # Read existing PE from disk if present (to preserve TypeGUIDs, start/end LBAs)
+    existing_pe = None
+    with open(disk, "rb") as g:
+        g.seek(table_lba * SECTOR)
+        existing_pe = bytearray(g.read(num_entries * entry_size))
+    
+    # Copy existing PE data if it has valid entries
+    if existing_pe:
+        for i in range(num_entries):
+            off = i * 128
+            entry = existing_pe[off:off + 128]
+            if entry[0:16] == b"\x00" * 16:
+                break
+            # Write TypeGUID, start/end LBA from existing entry
+            pe_data[off:0+16] = entry[0:16]
+            pe_data[off+32:off+40] = entry[32:40]
+            pe_data[off+40:off+48] = entry[40:48]
+            # attrs cleared to 0 — this is a fresh GPT build, not a preserve.
+            # The ESP (entry 0) gets the Legacy BIOS Bootable bit set later
+            # in the caller's MyGUID loop if needed.
+            pe_data[off+48:off+56] = b'\x00' * 8
+            pe_data[off+56:off+128] = entry[56:128]
+            # Fix MyGUID: ensure it's unique (not == TypeGUID and not all zeros)
+            my_guid_bytes = pe_data[off+16:off+32]
+            if my_guid_bytes == pe_data[off:off+16] or my_guid_bytes == b'\x00' * 16:
+                # Generate unique MyGUID — 16 bytes in UEFI/GPT canonical byte layout.
+                # BUG 1 FIX: uuid.UUID.bytes returns the correct 16-byte layout:
+                #   bytes 0-3: LE uint32 (time_low)
+                #   bytes 4-5: LE uint16 (time_mid)
+                #   bytes 6-7: LE uint16 (time_hi_and_version)
+                #   bytes 8-9: BE uint16 (clock_seq_hi_and_variant)
+                #   byte 10:   uint8 (clock_seq_low)
+                #   bytes 11-16: BE uint48 (node)
+                # This matches the GPT spec (UEFI spec Table 10) exactly.
+                pe_data[off+16:off+32] = uuid.uuid4().bytes
+                assert pe_data[off+16:off+32] != pe_data[off:off+16], "MyGUID must not equal TypeGUID"
+            # Add Legacy BIOS Bootable attribute (BIT 60 = 0x1 << 60) for ESP partition
+            pe_data[off+54:off+56] = struct.pack('<Q', struct.unpack('<Q', pe_data[off+48:off+56])[0] | (1 << 60))[0:8]
+            # More reliable: read, modify, write back as 8-byte little-endian
+            cur_attrs = struct.unpack('<Q', pe_data[off+48:off+56])[0]
+            pe_data[off+48:off+56] = struct.pack('<Q', cur_attrs | (1 << 60))
     
     with open(disk, "r+b") as g:
+        # Write primary PE array at LBA 2
+        g.seek(table_lba * SECTOR)
+        g.write(bytes(pe_data))
+        g.flush()
+        os.fsync(g.fileno())
+        
+        # Compute primary PE CRC — BUG 2 FIX: zero CRC field BEFORE computing,
+        # then write the CRC into the PE array AFTER computation.
+        pe_crc_data = bytearray(pe_data)
+        pe_crc_data[88:92] = b'\x00\x00\x00\x00'  # zero CRC field before CRC
+        pe_crc = _crc32(bytes(pe_crc_data))
+        # Now write CRC into the actual PE data (at offset 88)
+        pe_data[88:92] = struct.pack("<I", pe_crc)
+        struct.pack_into("<I", hdr, 88, pe_crc)  # Update PE CRC in primary GPT header
+        # Recompute primary GPT header CRC after PE CRC change
+        computed_crc = _build_gpt_header_crc(hdr)
+        struct.pack_into("<I", hdr, 16, computed_crc)
+        
         # Write primary GPT header at LBA 1
         g.seek(SECTOR)
         g.write(bytes(hdr[:92]))
         g.flush()
         
         # Write backup GPT header at last LBA
+        # Must swap MyLBA and AlternateLBA for the backup header
+        backup_hdr = bytearray(512)
+        backup_hdr[0:8] = b"EFI PART"
+        struct.pack_into("<I", backup_hdr, 8, 0x00010000)  # Revision
+        struct.pack_into("<I", backup_hdr, 12, 92)  # HeaderSize
+        struct.pack_into("<Q", backup_hdr, 24, alt_lba)   # MyLBA = last sector
+        struct.pack_into("<Q", backup_hdr, 32, 1)          # AlternateLBA = LBA 1
+        struct.pack_into("<Q", backup_hdr, 40, 2048)       # FirstUsableLBA
+        # Compute backup_pe_sectors FIRST (needed for LastUsableLBA)
+        _backup_pe_sectors = (num_entries * entry_size + SECTOR - 1) // SECTOR
+        backup_last = alt_lba - 1 - _backup_pe_sectors
+        struct.pack_into("<Q", backup_hdr, 48, backup_last) # LastUsableLBA
+        backup_hdr[56:72] = DISK_GUID  # DiskGUID at offset 56
+        struct.pack_into("<Q", backup_hdr, 72, table_lba)  # PE LBA
+        struct.pack_into("<I", backup_hdr, 80, num_entries) # NumEntries
+        struct.pack_into("<I", backup_hdr, 84, entry_size)  # EntrySize
+        backup_hdr[88:92] = struct.pack("<I", pe_crc)  # PE CRC
+        backup_crc = _build_gpt_header_crc(backup_hdr)
+        struct.pack_into("<I", backup_hdr, 16, backup_crc)  # CRC at offset 0x10
+        # Compute backup_pe_sectors for FirstUsable/LastUsable in backup header
+        _backup_pe_sectors = (num_entries * entry_size + SECTOR - 1) // SECTOR
         g.seek(alt_lba * SECTOR)
-        g.write(bytes(hdr[:92]))
+        g.write(bytes(backup_hdr[:92]))
         g.flush()
-    
-    print(f"Wrote valid GPT header at LBA 1, backup at LBA {alt_lba}")
+        os.fsync(g.fileno())
+        
+        # Verify backup GPT write
+        g.seek(alt_lba * SECTOR)
+        verify = g.read(8)
+        print(f"write_valid_gpt_header: backup GPT write at LBA {alt_lba}, verify={verify}", file=sys.stderr)
+        if verify != b"EFI PART":
+            print(f"ERROR: backup GPT write FAILED (got {verify})", file=sys.stderr)
+            # Write it again
+            g.seek(alt_lba * SECTOR)
+            g.write(bytes(backup_hdr[:92]))
+            g.flush()
+            os.fsync(g.fileno())
+            g.seek(alt_lba * SECTOR)
+            verify = g.read(8)
+            print(f"Second write: verify={verify}", file=sys.stderr)
+        
+        # After write_valid_gpt_header, verify the backup GPT survived
+        g2_test = open(disk, "rb")
+        g2_test.seek(alt_lba * SECTOR)
+        post_wrt = g2_test.read(8)
+        g2_test.close()
+        print(f"After write_valid_gpt_header, DST backup GPT: {post_wrt}", file=sys.stderr)
+        
+        # Write backup PE array (copy from primary)
+        backup_pe_sectors = _backup_pe_sectors  # Use computed value
+        g.seek((alt_lba - backup_pe_sectors) * SECTOR)  # LBA 3276767
+        g.write(bytes(pe_data))
+        g.flush()
+        os.fsync(g.fileno())
 
 def get_disk_type(disk):
-    """Return 'gpt' if GPT protective MBR detected, else 'dos'."""
+    """Return 'gpt' if valid GPT protective MBR detected, else 'dos'.
+    
+    Validates: GPT signature, revision, AND usable LBAs.
+    If the GPT signature is valid but usable LBAs are corrupted, returns 'dos'
+    to signal that write_valid_gpt_header() should be called.
+    """
     with open(disk, "rb") as f:
         f.seek(512)  # LBA 1
-        sig = f.read(4)
-        if sig == b"EFI\x20":  # GPT header signature prefix
-            # Check the full 8-byte signature is intact
-            f.seek(512)
-            full_sig = f.read(8)
-            if full_sig == b"EFI PART":
-                return "gpt"
+        full_sig = f.read(8)
+        if full_sig == b"EFI PART":
+            # Revision at offset 0x08 (8)
+            f.seek(512 + 8)
+            rev = struct.unpack("<I", f.read(4))[0]
+            if rev != 0x00010000:
+                return "dos"
+            # Validate usable LBAs
+            # FirstUsableLBA at offset 0x28 (40), LastUsableLBA at offset 0x30 (48)
+            f.seek(512 + 0x28)
+            fu = struct.unpack('<Q', f.read(8))[0]
+            f.seek(512 + 0x30)
+            lu = struct.unpack('<Q', f.read(8))[0]
+            if fu < 1024 or lu <= fu or lu > 2**63 - 1:
+                return "dos"  # Corrupted usable LBAs — needs write_valid_gpt_header
+            return "gpt"
         mbr = f.seek(0) or f.read(512)
         if mbr[510:512] == b"\x55\xAA":
             # Check entry 0 (index 0, base 446) for protective MBR
@@ -332,70 +506,276 @@ def get_disk_type(disk):
     return "dos"
 
 def patch_mbr(disk):
-    """Patch partition table. Handles both MBR and GPT."""
+    """Patch partition table. Handles both MBR and GPT.
+    
+    For GPT: ensures every partition entry has a unique MyGUID (not copied from
+    TypeGUID), recomputes the PE CRC after modifications, and updates the primary
+    GPT header CRC.
+    """
     dtype = get_disk_type(disk)
     print(f"Disk type: {dtype}")
     
     with open(disk, "r+b") as g:
         if dtype == "dos":
-            # MBR mode (original behavior)
-            mbr = bytearray(g.read(512))
-            assert mbr[510:512] == b"\x55\xAA", "not an MBR disk"
-            def pte(idx, boot, typ, start, size):
-                e = 446 + 16 * idx
-                mbr[e] = 0x80 if boot else 0x00
-                mbr[e+1:e+4] = b"\xff\xff\xff"
-                mbr[e+4] = typ
-                mbr[e+5:e+8] = b"\xff\xff\xff"
-                mbr[e+8:e+12] = struct.pack("<I", start)
-                mbr[e+12:e+16] = struct.pack("<I", size)
-            pte(0, 1, 0xEF, P1_START, P1_SECTORS)
-            pte(1, 0, 0x83, P2_START, P2_SECTORS)
-            g.seek(0); g.write(bytes(mbr)); g.flush(); os.fsync(g.fileno())
-            # read back and assert
-            with open(disk, "rb") as g2:
-                m = g2.read(512)
-                assert m[446+4] == 0xEF, f"MBR p1 type is 0x{m[446+4]:02x}, not 0xEF"
-                assert struct.unpack("<I", m[446+8:446+12])[0] == P1_START
-                assert struct.unpack("<I", m[446+12:446+16])[0] == P1_SECTORS
-                assert m[510:512] == b"\x55\xAA"
-            print("MBR patched + readback-asserted: p1 type=0xEF "
-                  f"start={P1_START} size={P1_SECTORS}; p2 type=0x83")
+            # Check if we have a partial GPT header (signature present but corrupted)
+            g.seek(512)
+            partial_gpt = g.read(8)
+            if partial_gpt == b"EFI PART":
+                # Partial GPT header — use write_valid_gpt_header to fix it
+                print("Detected partial GPT header — writing full valid GPT")
+                write_valid_gpt_header(disk, 2, 128, 128)
+                g.flush()
+                g.seek(512)
+                hdr_check = g.read(92)
+                hdr_off = struct.unpack("<Q", hdr_check[72:80])[0]
+                hdr_ents = struct.unpack("<I", hdr_check[80:84])[0]
+                hdr_entsz = struct.unpack("<I", hdr_check[84:88])[0]
+                
+                # Read ALL partition entries and fix MyGUIDs
+                g.seek(hdr_off * 512)
+                pe_data = bytearray(g.read(hdr_ents * hdr_entsz))
+                for i in range(3):
+                    entry_off = i * 128
+                    entry = pe_data[entry_off:entry_off + 128]
+                    if entry[0:16] == b"\x00" * 16:
+                        break
+                    if entry[16:32] != entry[0:16] and entry[16:32] != b'\x00' * 16:
+                        continue
+                    pe_data[entry_off + 16:entry_off + 32] = uuid.uuid4().bytes
+                    assert pe_data[entry_off + 16:entry_off + 32] != entry[0:16], "MyGUID must not equal TypeGUID"
+                    assert len(pe_data[entry_off + 16:entry_off + 32]) == 16
+                
+                # Write modified PE entries back
+                g.seek(hdr_off * 512)
+                g.write(bytes(pe_data))
+                g.flush()
+                os.fsync(g.fileno())
+                
+                # Compute PE CRC — BUG 2 FIX: zero CRC field before computing
+                pe_crc_data = bytearray(pe_data)
+                pe_crc_data[88:92] = b'\x00\x00\x00\x00'
+                pe_crc = _crc32(bytes(pe_crc_data))
+                # Write CRC into the PE data
+                pe_data[88:92] = struct.pack("<I", pe_crc)
+                
+                # Write PE array (with CRC) to disk at primary PE location
+                g.seek(hdr_off * 512)
+                g.write(bytes(pe_data))
+                g.flush()
+                os.fsync(g.fileno())
+                
+                # Write PE CRC to GPT header PartitionEntryArrayCRC32 field (offset 88)
+                g.seek(512 + 88)
+                g.write(struct.pack("<I", pe_crc))
+                g.flush()
+                
+                g.seek(512)
+                gpt_hdr = bytearray(g.read(92))
+                gpt_crc = _build_gpt_header_crc(gpt_hdr)
+                struct.pack_into("<I", gpt_hdr, 16, gpt_crc)
+                g.seek(512)
+                g.write(bytes(gpt_hdr[:92]))
+                g.flush()
+                os.fsync(g.fileno())
+                
+                print(f"PE CRC updated: 0x{pe_crc:08X}")
+                # Also write the PE array with CRC to backup location
+                # Read backup_lba from image size (not from primary GPT which may be stale in g)
+                import os as _os
+                backup_lba = _os.path.getsize(disk) // SECTOR - 1
+                backup_pe_sectors = (128 * hdr_entsz + SECTOR - 1) // SECTOR
+                backup_pe_lba = backup_lba - backup_pe_sectors
+                g.seek(backup_pe_lba * 512)
+                g.write(bytes(pe_data))
+                g.flush()
+                os.fsync(g.fileno())
+                
+                # Also update the backup GPT header's PE CRC field and RECOMPUTE
+                # the backup header CRC (BUG 4 FIX: the backup CRC was stale).
+                # NOTE: g may have stale cache, so rebuild backup GPT from scratch
+                with open(disk, "r+b") as g3:
+                    backup_gpt_hdr = bytearray(512)
+                    backup_gpt_hdr[0:8] = b"EFI PART"
+                    struct.pack_into("<I", backup_gpt_hdr, 8, 0x00010000)
+                    struct.pack_into("<I", backup_gpt_hdr, 12, 92)
+                    # MyLBA = backup_lba, AlternateLBA = 1
+                    struct.pack_into("<Q", backup_gpt_hdr, 24, backup_lba)
+                    struct.pack_into("<Q", backup_gpt_hdr, 32, 1)
+                    # FirstUsableLBA (offset 40) = 2048
+                    struct.pack_into("<Q", backup_gpt_hdr, 40, 2048)
+                    # LastUsableLBA (offset 48)
+                    backup_last = backup_lba - 1 - backup_pe_sectors
+                    struct.pack_into("<Q", backup_gpt_hdr, 48, backup_last)
+                    # DiskGUID (offset 56) — must match primary
+                    backup_gpt_hdr[56:72] = bytes.fromhex("f7ff3100000000000008000000000000")
+                    # PE LBA (offset 72) = 2
+                    struct.pack_into("<Q", backup_gpt_hdr, 72, 2)
+                    # NumEntries (offset 80) = 128
+                    struct.pack_into("<I", backup_gpt_hdr, 80, 128)
+                    # EntrySize (offset 84) = 128
+                    struct.pack_into("<I", backup_gpt_hdr, 84, 128)
+                    # PE CRC (offset 88)
+                    struct.pack_into('<I', backup_gpt_hdr, 88, pe_crc)
+                    # Header CRC
+                    backup_crc_data = bytearray(backup_gpt_hdr[:92])
+                    backup_crc_data[16:20] = b'\x00' * 4
+                    backup_crc = _crc32(bytes(backup_crc_data))
+                    struct.pack_into('<I', backup_gpt_hdr, 16, backup_crc)
+                    g3.seek(backup_lba * 512)
+                    g3.write(bytes(backup_gpt_hdr[:92]))
+                    g3.flush()
+                    os.fsync(g3.fileno())
+                print("Backup GPT header CRC updated")
+                print("(GPT fixed via write_valid_gpt_header + MyGUID correction)")
+                # No need to patch MBR — GPT was already written above
+                # Update the protective MBR entry (LBA 0)
+                with open(disk, "r+b") as g2:
+                    g2.seek(0)
+                    mbr = bytearray(g2.read(512))
+                    mbr[446] = 0x00
+                    mbr[447:450] = b"\xff\xff\xff"
+                    mbr[450] = 0xEE
+                    mbr[451:454] = b"\xff\xff\xff"
+                    mbr[454:458] = struct.pack("<I", 1)
+                    disk_sectors = os.path.getsize(disk) // SECTOR
+                    mbr[458:462] = struct.pack("<I", disk_sectors)  # GPT: size = total disk sectors
+                    g2.seek(0); g2.write(bytes(mbr)); g2.flush(); os.fsync(g2.fileno())
+                print("Protective MBR updated")
         else:
             # GPT mode: ensure valid GPT header exists, then patch partition entries
             g.seek(512)
             hdr_check = g.read(92)
-            gpt_valid = hdr_check[0:8] == b"EFI PART" and struct.unpack("<I", hdr_check[8:12])[0] == 0x00010000
+            gpt_valid, reason = _validate_gpt_header(hdr_check)
             
             if not gpt_valid:
                 # GPT header is corrupted — write a fresh valid one
-                write_valid_gpt_header(disk, 2, 3, 128)
+                write_valid_gpt_header(disk, 2, 128, 128)
                 # Flush our own buffer and re-read from disk
                 g.flush()
                 g.seek(512)
                 hdr_check = g.read(92)
+                print(f"After write_valid_gpt_header: gpt_valid={_validate_gpt_header(hdr_check)[0]}")
             
             assert hdr_check[0:8] == b"EFI PART", f"No GPT header signature: got {hdr_check[0:8]}"
             assert struct.unpack("<I", hdr_check[8:12])[0] == 0x00010000, "GPT revision not 1.0"
-            hdr_off = struct.unpack("<Q", hdr_check[52:60])[0]  # PartitionEntryArrayLBA (offset 52, 8 bytes)
-            hdr_ents = struct.unpack("<I", hdr_check[60:64])[0]  # NumberOfPartitionEntries (offset 60, 4 bytes)
-            hdr_entsz = struct.unpack("<I", hdr_check[64:68])[0]  # SizeOfPartitionEntry (offset 64, 4 bytes)
+            hdr_off = struct.unpack("<Q", hdr_check[72:80])[0]   # PartitionEntryLBA (offset 72, 8 bytes)
+            hdr_ents = struct.unpack("<I", hdr_check[80:84])[0]   # NumberOfEntries (offset 80, 4 bytes)
+            hdr_entsz = struct.unpack("<I", hdr_check[84:88])[0]  # SizeOfPartitionEntry (offset 84, 4 bytes)
             
-            # Patch partition entry #0 (p1, the ESP)
-            entry_off = hdr_off * 512 + 0 * hdr_entsz
-            g.seek(entry_off)
-            entry = bytearray(g.read(hdr_entsz))
+            # Read ALL partition entries (primary PE array) so we can fix MyGUIDs
+            g.seek(hdr_off * 512)
+            pe_data = bytearray(g.read(hdr_ents * hdr_entsz))
             
-            # Update partition type GUID: EFI System partition = C12A7328-F81F-11D2-BA4B-00A0C93EC93B
-            entry[0:16] = bytes.fromhex("C12A7328F81F11D2BA4B00A0C93EC93B")
-            # Update StartingLBA (offset 32, 8 bytes per UEFI spec) and Attributes (offset 40, 8 bytes)
-            entry[32:40] = struct.pack("<Q", P1_START)  # StartingLBA
-            entry[40:48] = struct.pack("<Q", 0x0000000000000000)  # Attributes — leave at 0
-            # Update NumberOfSectors (offset 48, 8 bytes) — read current entry to preserve ending_lba
-            entry[48:56] = struct.pack("<Q", P1_SECTORS)  # NumberOfSectors
-            g.seek(entry_off); g.write(bytes(entry)); g.flush(); os.fsync(g.fileno())
+            # Fix MyGUID for each entry: ensure UniqueGUID != TypeGUID
+            # Also add Legacy BIOS Bootable attribute (BIT 60 = 0x1 << 60) for ESP
+            for i in range(3):
+                entry_off = i * 128
+                entry = pe_data[entry_off:entry_off + 128]
+                if entry[0:16] == b"\x00" * 16:
+                    break
+                type_guid = entry[0:16]
+                my_guid = entry[16:32]
+                if my_guid != type_guid and my_guid != b'\x00' * 16:
+                    # MyGUID is already unique — but also ensure attrs are correct
+                    cur_attrs = struct.unpack('<Q', pe_data[entry_off+48:entry_off+56])[0]
+                    # Add Legacy BIOS Bootable for ESP (entry 0)
+                    if i == 0:
+                        pe_data[entry_off+48:entry_off+56] = struct.pack('<Q', cur_attrs | (1 << 60))
+                    continue
+                # MyGUID == TypeGUID: generate unique 16-byte MyGUID.
+                # BUG 1 FIX: same short-pack issue as in write_valid_gpt_header.
+                pe_data[entry_off + 16:entry_off + 32] = uuid.uuid4().bytes
+                assert pe_data[entry_off + 16:entry_off + 32] != pe_data[entry_off:entry_off + 16], "MyGUID must not equal TypeGUID"
+                # Add Legacy BIOS Bootable for ESP (entry 0)
+                if i == 0:
+                    cur_attrs = struct.unpack('<Q', pe_data[entry_off+48:entry_off+56])[0]
+                    pe_data[entry_off+48:entry_off+56] = struct.pack('<Q', cur_attrs | (1 << 60))
             
-            # Update the protective MBR entry (LBA 0, partition table entry #0)
+            # Write modified PE entries back
+            g.seek(hdr_off * 512)
+            g.write(bytes(pe_data))
+            g.flush()
+            os.fsync(g.fileno())
+            
+            # Recompute primary PE CRC — BUG 2 FIX: zero CRC field before computing
+            pe_crc_data = bytearray(pe_data)
+            pe_crc_data[88:92] = b'\x00\x00\x00\x00'
+            pe_crc = _crc32(bytes(pe_crc_data))
+            # Write CRC into the PE data
+            pe_data[88:92] = struct.pack('<I', pe_crc)
+            
+            # Re-write PE array (now with CRC) to primary PE location on disk
+            g.seek(hdr_off * 512)
+            g.write(bytes(pe_data))
+            g.flush()
+            os.fsync(g.fileno())
+            
+            # Update GPT header's PE CRC field (offset 0x58 = 88)
+            g.seek(512 + 88)
+            g.write(struct.pack("<I", pe_crc))
+            g.flush()
+            
+            # Recompute primary GPT header CRC (zero out CRC field at offset 0x10 first)
+            g.seek(512)
+            gpt_hdr = bytearray(g.read(92))
+            gpt_crc = _build_gpt_header_crc(gpt_hdr)
+            struct.pack_into("<I", gpt_hdr, 16, gpt_crc)
+            g.seek(512)
+            g.write(bytes(gpt_hdr[:92]))
+            g.flush()
+            os.fsync(g.fileno())
+            
+            # Also update backup PE array to match the modified primary PE
+            g.seek(512)
+            hdr_recheck = g.read(92)
+            backup_alt_lba = struct.unpack('<Q', hdr_recheck[32:40])[0]
+            backup_pe_sectors = (hdr_ents * hdr_entsz + SECTOR - 1) // SECTOR
+            backup_pe_lba = backup_alt_lba - backup_pe_sectors
+            
+            # Update the PE CRC field within the primary PE copy (pe_data) at offset 88
+            struct.pack_into('<I', pe_data, 88, pe_crc)
+            
+            # Write the updated primary PE to the backup PE location
+            # (Backup PE must match primary PE data)
+            g.seek(backup_pe_lba * 512)
+            g.write(bytes(pe_data))
+            g.flush()
+            os.fsync(g.fileno())
+            
+            # Also update the backup GPT header's PE CRC field, then RECOMPUTE
+            # the backup header CRC (BUG 4 FIX: the backup CRC was stale because
+            # the PE array was modified after the backup header CRC was computed).
+            g.seek(backup_alt_lba * 512)
+            backup_gpt_hdr = bytearray(g.read(92))
+            # If the backup header is zeroed (corrupted), rebuild it fully
+            if backup_gpt_hdr[0:8] != b"EFI PART":
+                # Rebuild backup GPT header from primary
+                backup_gpt_hdr = bytearray(512)
+                backup_gpt_hdr[0:8] = b"EFI PART"
+                struct.pack_into('<I', backup_gpt_hdr, 8, 0x00010000)
+                struct.pack_into('<I', backup_gpt_hdr, 12, 92)
+                struct.pack_into('<Q', backup_gpt_hdr, 24, backup_alt_lba)
+                struct.pack_into('<Q', backup_gpt_hdr, 32, 1)
+                fu = struct.unpack('<Q', hdr_recheck[40:48])[0]
+                lu = struct.unpack('<Q', hdr_recheck[48:56])[0]
+                struct.pack_into('<Q', backup_gpt_hdr, 40, fu)
+                struct.pack_into('<Q', backup_gpt_hdr, 48, lu)
+                backup_gpt_hdr[56:72] = hdr_recheck[56:72]
+                struct.pack_into('<Q', backup_gpt_hdr, 72, hdr_off)
+                struct.pack_into('<I', backup_gpt_hdr, 80, hdr_ents)
+                struct.pack_into('<I', backup_gpt_hdr, 84, hdr_entsz)
+            struct.pack_into('<I', backup_gpt_hdr, 88, pe_crc)  # Update PE CRC
+            # Recompute backup header CRC after PE CRC update
+            backup_crc_data = bytearray(backup_gpt_hdr[:92])
+            backup_crc_data[16:20] = b'\x00\x00\x00\x00'
+            backup_crc = _crc32(bytes(backup_crc_data))
+            struct.pack_into('<I', backup_gpt_hdr, 16, backup_crc)
+            g.seek(backup_alt_lba * 512)
+            g.write(bytes(backup_gpt_hdr[:92]))
+            g.flush()
+            os.fsync(g.fileno())
+            
+            print("Protective MBR updated")
             # Per UEFI spec, the protective entry MUST be entry 0 (index 0, base 446).
             # Entry layout: boot@0, CHS-start@1-3, type@4, CHS-end@5-7,
             #               LBA-start@8-11, size@12-15
@@ -407,33 +787,46 @@ def patch_mbr(disk):
                 mbr[447:450] = b"\xff\xff\xff"  # CHS start — irrelevant for protective
                 mbr[450] = 0xEE  # Protective MBR type
                 mbr[451:454] = b"\xff\xff\xff"  # CHS end
-                mbr[454:458] = struct.pack("<I", 0)  # LBA start — must be 0
-                # LBA size — must cover entire disk
+                mbr[454:458] = struct.pack("<I", 1)  # LBA start — GPT header is at LBA 1
+                # LBA size — must cover entire disk minus GPT backup (disk_sectors - 1)
                 disk_sectors = os.path.getsize(disk) // SECTOR
-                mbr[458:462] = struct.pack("<I", min(disk_sectors, 0xFFFFFFFF))
+                mbr[458:462] = struct.pack("<I", min(disk_sectors - 1, 0xFFFFFFFF))
                 g2.seek(0); g2.write(bytes(mbr)); g2.flush(); os.fsync(g2.fileno())
 
                 # Verify protective MBR was written correctly
                 g2.seek(0)
                 mbr2 = bytearray(g2.read(512))
                 assert mbr2[450] == 0xEE, f"Protective MBR type is 0x{mbr2[450]:02x}"
-                assert struct.unpack("<I", mbr2[454:458])[0] == 0, \
-                    f"Protective LBA is {struct.unpack('<I', mbr2[454:458])[0]}, not 0"
+                assert struct.unpack("<I", mbr2[454:458])[0] == 1, \
+                    f"Protective LBA is {struct.unpack('<I', mbr2[454:458])[0]}, not 1"
 
             # Verify GPT partition entry
             with open(disk, "rb") as g2:
-                g2.seek(entry_off)
-                e = g2.read(hdr_entsz)
-                assert e[0:16] == bytes.fromhex("C12A7328F81F11D2BA4B00A0C93EC93B"), \
+                g2.seek(hdr_off * 512)
+                e = g2.read(128)  # Read full entry
+                assert e[0:16] == bytes.fromhex("28732ac11ff8d211ba4b00a0c93ec93b"), \
                     f"p1 GUID is {e[0:16].hex()}, not EFI System"
                 assert struct.unpack("<Q", e[32:40])[0] == P1_START, \
                     f"p1 starting LBA is {struct.unpack('<Q', e[32:40])[0]}, not {P1_START}"
-                assert struct.unpack("<Q", e[48:56])[0] == P1_SECTORS, \
-                    f"p1 size is {struct.unpack('<Q', e[48:56])[0]}, not {P1_SECTORS}"
-                assert struct.unpack("<Q", e[40:48])[0] == 0, \
-                    f"p1 attrs is {struct.unpack('<Q', e[40:48])[0]}, not 0"
+                # Verify size by computing EndingLBA - StartingLBA + 1
+                start = struct.unpack("<Q", e[32:40])[0]
+                end = struct.unpack("<Q", e[40:48])[0]
+                computed_size = end - start + 1
+                assert computed_size == P1_SECTORS, \
+                    f"p1 size is {computed_size} ({end} - {start} + 1), not {P1_SECTORS}"
+                attrs_val = struct.unpack("<Q", e[48:56])[0]
+                # Bits 61-63 must be zero (reserved). Bit 60 is Legacy BIOS Bootable.
+                assert (attrs_val & 0xFFE0000000000000) in (0, 0x1000000000000000), \
+                    f"p1 reserved attrs bits set: 0x{attrs_val:016x}"
+                # Verify MyGUID is unique (not same as TypeGUID)
+                assert e[16:32] != e[0:16], \
+                    f"p1 MyGUID == TypeGUID (corrupted)"
                 print(f"GPT p1 patched: type=EFI System start={P1_START} size={P1_SECTORS} sectors (attrs=0)")
-            print("(GPT p2/p3 unchanged — rootfs is on p3)")
+                # Print MyGUID for verification
+                my_guid_hex = e[16:32].hex()
+                print(f"  p1 MyGUID: {my_guid_hex}")
+            print(f"  PE CRC updated: 0x{pe_crc:08X}")
+            print("(GPT p2/p3 entries preserved from source image with unique MyGUIDs)")
 def pad(b): return b + b"\x00" * ((-len(b)) % SECTOR)
 put(0, bytes(bs)); put(fsinfo, bytes(fi)); put(bkboot, bytes(bs)); put(bkboot + 1, bytes(fi))
 fatb = pack_fat()

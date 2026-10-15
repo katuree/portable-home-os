@@ -13,7 +13,7 @@ rm -f "$LOG"
   -machine q35 -accel tcg \
   -m 2048 -smp 2 \
   -kernel "$K" -initrd "$I" \
-  -append "root=/dev/sda2 rw console=ttyS0,115200" \
+  -append "root=/dev/sda3 rootfstype=ext4 rw console=ttyS0,115200" \
   -drive if=none,file="$DISK",id=disk0 \
   -device ide-hd,bus=ide.1,unit=0,drive=disk0 \
   -netdev user,id=n0 -device virtio-net-pci,netdev=n0 \

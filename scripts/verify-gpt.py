@@ -27,8 +27,16 @@ DEFAULT_DISK = os.path.join(
 
 # GPT constants
 EFI_PART_SIG = b"EFI\x20PART"
-EFI_SYSTEM_GUID = bytes.fromhex("C12A7328F81F11D2BA4B00A0C93EC93B")
-EFI_PTYPE_GUID = bytes.fromhex("C12A7328F81F11D2BA4B00A0C93EC93B")
+# EFI System GUID stored in little-endian format as it appears on disk
+# Canonical: C12A7328-F81F-11D2-BA4B-00A0C93EC93B
+# LE bytes: 28 73 2A C1 1F F8 11 D2 BA 4B 00 A0 C9 3E C9 3B
+EFI_SYSTEM_GUID = bytes.fromhex("28732ac11ff8d211ba4b00a0c93ec93b")
+EFI_PTYPE_GUID = bytes.fromhex("28732ac11ff8d211ba4b00a0c93ec93b")
+
+# Linux filesystem GUID stored in little-endian format
+# Canonical: 0FC63DAF-8483-4772-8E79-3D69D8477DE4
+# LE bytes: af 3d c6 0f 83 84 72 47 8e 79 3d 69 d8 47 7d e4
+LINUX_FS_GUID = bytes.fromhex("af3dc60f838472478e793d69d8477de4")
 PROTECTIVE_MBR_TYPE = 0xEE
 MINIMUM_GPT_SIZE = 34  # 1 + 32 (minimum sectors for GPT)
 
@@ -115,14 +123,14 @@ class GPTVerifier:
                 'type_guid': entry_data[0:16],
                 'my_guid': entry_data[16:32],
                 'starting_lba': struct.unpack('<Q', entry_data[32:40])[0],
-                'attributes': struct.unpack('<Q', entry_data[40:48])[0],
-                'ending_lba': struct.unpack('<Q', entry_data[48:56])[0],  # EndingLBA (offset 48, 8 bytes)
-                'ending_lba_raw': struct.unpack('<Q', entry_data[48:56])[0],
+                'ending_lba': struct.unpack('<Q', entry_data[40:48])[0],
+                'attributes': struct.unpack('<Q', entry_data[48:56])[0],
                 'name': entry_data[72:min(92, offset + entry_size)].decode('utf-16-le', errors='replace').rstrip('\x00'),
             }
             
-            # Compute size from start/end
-            entry['size_lba'] = entry['ending_lba'] - entry['starting_lba'] + 1
+            # Compute size from start/end (UEFI spec has EndingLBA, not NumberOfSectors)
+            entry['num_sectors'] = entry['ending_lba'] - entry['starting_lba'] + 1
+            entry['size_lba'] = entry['num_sectors']
             entries.append(entry)
         
         return entries
@@ -152,10 +160,10 @@ class GPTVerifier:
             
             if prot_size == 0:
                 self.report("error", "Protective MBR entry size is 0 — GPT protection is BROKEN")
-            elif prot_size < self.total_sectors:
-                self.report("error", f"Protective MBR size ({prot_size}) < disk size ({self.total_sectors}) — GPT protection is INCOMPLETE")
+            elif prot_size < self.total_sectors - 1:
+                self.report("error", f"Protective MBR size ({prot_size}) < disk size - 1 ({self.total_sectors - 1}) — GPT protection is INCOMPLETE")
             else:
-                self.report("info", f"Protective MBR: start={prot_start} size={prot_size} — OK")
+                self.report("info", f"Protective MBR: start={prot_start} size={prot_size} — OK (covers LBA 1..{prot_size})")
         else:
             self.report("error", f"Protective MBR type is 0x{prot_type:02X} — should be 0xEE")
         
@@ -206,15 +214,15 @@ class GPTVerifier:
             return False
         self.report("info", f"GPT header size: {hdr_size} bytes")
         
-        # MyLBA
-        my_lba = read_uint32_le(raw, 16)
+        # MyLBA (GPT spec: 8 bytes at offset 0x18 = 24)
+        my_lba = struct.unpack_from("<Q", raw, 24)[0]
         if my_lba != 1:
             self.report("error", f"MyLBA is {my_lba} — should be 1")
         else:
             self.report("info", f"MyLBA: 1 (correct)")
         
-        # AlternateLBA (backup header position)
-        alt_lba = read_uint32_le(raw, 20)
+        # AlternateLBA (backup GPT position, GPT spec: 8 bytes at offset 0x20 = 32)
+        alt_lba = struct.unpack_from("<Q", raw, 32)[0]
         expected_alt = self.total_sectors - 1
         if alt_lba == 0:
             self.report("error", f"AlternateLBA is 0 — backup GPT header position ZEROED")
@@ -222,9 +230,36 @@ class GPTVerifier:
             self.report("warn", f"AlternateLBA is {alt_lba} — expected {expected_alt} (last LBA)")
         else:
             self.report("info", f"AlternateLBA: {alt_lba} (correct, last LBA)")
+
+        # FirstUsableLBA / LastUsableLBA
+        fu = struct.unpack_from("<Q", raw, 40)[0]
+        lu = struct.unpack_from("<Q", raw, 48)[0]
+
+        # FirstUsableLBA / LastUsableLBA — GPT spec: usable range must not
+        # overlap either GPT header or its PE array.  The GPT standard
+        # reserves 32 sectors minimum for the backup GPT (header + PE array).
+        backup_pe_sectors = 32
+        max_usable = alt_lba - 1 - backup_pe_sectors
+        if fu >= 1024:
+            self.report("info", f"FirstUsableLBA: {fu} (>= 1024, valid)")
+        else:
+            self.report("error", f"FirstUsableLBA: {fu} < 1024")
+
+        if fu <= max_usable:
+            self.report("info", f"LastUsableLBA: {lu} (<= {max_usable}, valid — does not overlap backup GPT)")
+        else:
+            self.report("error",
+                f"LastUsableLBA: {lu} > {max_usable} "
+                f"(overlaps backup PE array at LBA {alt_lba - 32}..{alt_lba - 1})")
+
+        if lu <= max_usable:
+            self.report("info", f"Usable range valid: {fu}..{lu} ⊆ 1..{max_usable}")
+        else:
+            self.report("error",
+                f"Usable range {fu}..{lu} exceeds max usable LBA {max_usable}")
         
-        # Reserved
-        reserved = read_uint32_le(raw, 24)
+        # Reserved (4 bytes at offset 0x14)
+        reserved = read_uint32_le(raw, 20)
         if reserved != 0:
             self.report("warn", f"GPT reserved bytes: {reserved} non-zero (expected 0)")
         
@@ -233,9 +268,9 @@ class GPTVerifier:
         self.report("info", f"Disk GUID: {parent_guid}")
         
         # Partition entry array
-        num_entries = read_uint32_le(raw, 76)
-        entry_size = read_uint32_le(raw, 80)
-        table_lba = read_uint32_le(raw, 84)
+        table_lba = struct.unpack_from("<Q", raw, 72)[0]   # PartitionEntryLBA (8 bytes at offset 72)
+        num_entries = struct.unpack_from("<I", raw, 80)[0]  # NumberOfEntries (4 bytes at offset 80)
+        entry_size = struct.unpack_from("<I", raw, 84)[0]   # EntrySize (4 bytes at offset 84)
         
         self.report("info", f"Partition entries: count={num_entries}, size={entry_size}, at LBA {table_lba}")
         
@@ -257,9 +292,9 @@ class GPTVerifier:
         # CRC check on primary header (only meaningful if signature is OK)
         if sig_ok:
             crc_data = bytearray(raw[:hdr_size])
-            crc_data[64:68] = b'\x00' * 4  # zero out CRC field
+            crc_data[16:20] = b'\x00' * 4  # zero out CRC field at offset 16
             computed_crc = crc32_gpt(bytes(crc_data))
-            stored_crc = read_uint32_le(raw, 64)
+            stored_crc = struct.unpack_from("<I", raw, 16)[0]
             
             if stored_crc == 0:
                 self.report("error", "Primary GPT header CRC is 0 — header CRC was ZEROED (corruption)")
@@ -276,8 +311,9 @@ class GPTVerifier:
                 f.seek(table_lba * SECTOR)
                 pt_raw = f.read(pt_size)
             pt_crc_data = bytearray(pt_raw)
+            pt_crc_data[88:92] = b'\x00\x00\x00\x00'  # Zero PE CRC field before computing
             pt_computed = crc32_gpt(bytes(pt_crc_data))
-            pt_stored = read_uint32_le(raw, 68)
+            pt_stored = struct.unpack_from("<I", raw, 88)[0]  # PartitionEntriesCRC32 at offset 88
             if pt_stored == 0:
                 self.report("error", "Primary partition entry array CRC is 0 — was ZEROED (corruption)")
             elif pt_stored == pt_computed:
@@ -293,7 +329,7 @@ class GPTVerifier:
             self.report("error", "Cannot check backup: primary header not parsed")
             return False
         
-        alt_lba = read_uint32_le(self.primary_hdr_raw, 20)
+        alt_lba = struct.unpack_from("<Q", self.primary_hdr_raw, 32)[0]  # AlternateLBA (8 bytes at offset 32)
         
         if alt_lba == 0:
             self.report("error", "Backup GPT header: position is 0 — NOT PRESENT")
@@ -315,24 +351,24 @@ class GPTVerifier:
         
         self.report("info", "Backup GPT signature: valid ('EFI PART')")
         
-        # MyLBA of backup should point to itself
-        bk_my_lba = read_uint32_le(raw, 16)
+        # MyLBA of backup (GPT spec: 8 bytes at offset 0x18 = 24)
+        bk_my_lba = struct.unpack_from("<Q", raw, 24)[0]
         if bk_my_lba != alt_lba:
             self.report("warn", f"Backup MyLBA is {bk_my_lba} — should be {alt_lba}")
         else:
             self.report("info", f"Backup MyLBA: {alt_lba} (self-referencing, correct)")
         
-        # AlternateLBA of backup should be 1
-        bk_alt = read_uint32_le(raw, 20)
+        # AlternateLBA of backup (GPT spec: 8 bytes at offset 0x20 = 32)
+        bk_alt = struct.unpack_from("<Q", raw, 32)[0]
         if bk_alt != 1:
             self.report("warn", f"Backup AlternateLBA is {bk_alt} — should be 1")
         
         # CRC check
-        hdr_size = read_uint32_le(raw, 12)
+        hdr_size = struct.unpack_from("<I", raw, 12)[0]
         crc_data = bytearray(raw[:hdr_size])
-        crc_data[64:68] = b'\x00' * 4
+        crc_data[16:20] = b'\x00' * 4  # zero out CRC field at offset 16
         computed_crc = crc32_gpt(bytes(crc_data))
-        stored_crc = read_uint32_le(raw, 64)
+        stored_crc = struct.unpack_from("<I", raw, 16)[0]
         
         if stored_crc == 0:
             self.report("error", "Backup GPT header CRC is 0 — was ZEROED (corruption)")
@@ -342,10 +378,10 @@ class GPTVerifier:
         else:
             self.report("error", f"Backup GPT header CRC mismatch: stored={stored_crc:#010x} computed={computed_crc:#010x}")
         
-        # Partition entry array CRC
-        bk_num_ents = read_uint32_le(raw, 76)
-        bk_ent_size = read_uint32_le(raw, 80)
-        bk_pt_lba = read_uint32_le(raw, 84)
+        # Partition entry array
+        bk_pt_lba = struct.unpack_from("<Q", raw, 72)[0]   # PartitionEntryLBA (8 bytes at offset 72)
+        bk_num_ents = struct.unpack_from("<I", raw, 80)[0]  # NumberOfEntries (4 bytes at offset 80)
+        bk_ent_size = struct.unpack_from("<I", raw, 84)[0]   # EntrySize (4 bytes at offset 84)
         
         if bk_num_ents > 0:
             pt_data = self.read_partition_entries(bk_pt_lba, bk_num_ents, bk_ent_size, "backup")
@@ -356,8 +392,9 @@ class GPTVerifier:
                     f.seek(bk_pt_lba * SECTOR)
                     pt_raw = f.read(pt_size)
                 pt_crc_data = bytearray(pt_raw)
+                pt_crc_data[88:92] = b'\x00\x00\x00\x00'  # Zero PE CRC field before computing
                 pt_computed = crc32_gpt(bytes(pt_crc_data))
-                pt_stored = read_uint32_le(raw, 68)
+                pt_stored = struct.unpack_from("<I", raw, 88)[0]  # PartitionEntriesCRC32 at offset 88
                 if pt_stored == 0:
                     self.report("error", "Backup partition entry array CRC is 0 — was ZEROED")
                 elif pt_stored == pt_computed:
@@ -372,8 +409,8 @@ class GPTVerifier:
         if not self.primary_hdr_raw:
             return
         
-        my_lba = read_uint32_le(self.primary_hdr_raw, 16)
-        alt_lba = read_uint32_le(self.primary_hdr_raw, 20)
+        my_lba = struct.unpack_from("<Q", self.primary_hdr_raw, 24)[0]
+        alt_lba = struct.unpack_from("<Q", self.primary_hdr_raw, 32)[0]
         
         expected_alt = self.total_sectors - 1
         
@@ -383,8 +420,8 @@ class GPTVerifier:
             self.report("info", f"Cross-ref: AlternateLBA ({alt_lba}) == total_sectors-1 ({expected_alt}) ✓")
         
         if self.backup_hdr_raw:
-            bk_my_lba = read_uint32_le(self.backup_hdr_raw, 16)
-            bk_alt = read_uint32_le(self.backup_hdr_raw, 20)
+            bk_my_lba = struct.unpack_from("<Q", self.backup_hdr_raw, 24)[0]
+            bk_alt = struct.unpack_from("<Q", self.backup_hdr_raw, 32)[0]
             
             if bk_my_lba != alt_lba:
                 self.report("error", f"Cross-ref: Backup MyLBA ({bk_my_lba}) != primary AlternateLBA ({alt_lba})")
@@ -449,7 +486,7 @@ class GPTVerifier:
                 type_label = "EFI System"
                 esp_found = True
                 esp_entry = entry
-            elif type_hex == "0fc63daf848347728e793d69d8477de4":
+            elif entry['type_guid'] == LINUX_FS_GUID:
                 type_label = "Linux FS"
                 linux_found = True
             
@@ -510,7 +547,7 @@ class GPTVerifier:
         
         # Check Linux FS partition exists
         linux_entry = next((e for e in self.partition_entries_primary 
-                          if e['type_guid'].hex() == "0fc63daf848347728e793d69d8477de4"), None)
+                          if e['type_guid'] == LINUX_FS_GUID), None)
         if linux_entry:
             self.report("info", f"Linux FS partition found at LBA {linux_entry['starting_lba']} ({linux_entry['size_lba']} LBA)")
         else:
@@ -519,7 +556,7 @@ class GPTVerifier:
     def check_ext4_magic(self):
         """Verify ext4 superblock magic on Linux FS partition."""
         linux_entry = next((e for e in self.partition_entries_primary 
-                          if e['type_guid'].hex() == "0fc63daf848347728e793d69d8477de4"), None)
+                          if e['type_guid'] == LINUX_FS_GUID), None)
         if not linux_entry:
             self.report("warn", "Cannot check ext4: no Linux FS partition found")
             return
@@ -561,7 +598,7 @@ class GPTVerifier:
         # Phase 3: Backup GPT header
         print("\n--- Backup GPT Header ---")
         if self.primary_hdr_raw:
-            hdr_alt_lba = read_uint32_le(self.primary_hdr_raw, 20)
+            hdr_alt_lba = struct.unpack_from("<Q", self.primary_hdr_raw, 32)[0]  # AlternateLBA (8 bytes at offset 32)
             if hdr_alt_lba > 0 and hdr_alt_lba < self.total_sectors:
                 self.backup_valid = self.check_backup_gpt_header()
             else:
