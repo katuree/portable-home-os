@@ -410,8 +410,7 @@ def write_valid_gpt_header(disk, table_lba, num_entries, entry_size):
         
         # Compute primary PE CRC — GPT spec: hash the partition entry array unchanged
         pe_crc = _crc32(bytes(pe_data))
-        # Write CRC into the actual PE data (at offset 88)
-        pe_data[88:92] = struct.pack("<I", pe_crc)
+        # Write CRC into primary GPT header only (NOT into pe_data)
         struct.pack_into("<I", hdr, 88, pe_crc)  # Update PE CRC in primary GPT header
         # Recompute primary GPT header CRC after PE CRC change
         computed_crc = _build_gpt_header_crc(hdr)
@@ -563,10 +562,8 @@ def patch_mbr(disk):
                 
                 # Compute PE CRC — GPT spec: hash the partition entry array unchanged
                 pe_crc = _crc32(bytes(pe_data))
-                # Write CRC into the PE data
-                pe_data[88:92] = struct.pack("<I", pe_crc)
                 
-                # Write PE array (with CRC) to disk at primary PE location
+                # Write PE array to disk at primary PE location
                 g.seek(hdr_off * 512)
                 g.write(bytes(pe_data))
                 g.flush()
@@ -719,10 +716,8 @@ def patch_mbr(disk):
             
             # Recompute primary PE CRC — GPT spec: hash the partition entry array unchanged
             pe_crc = _crc32(bytes(pe_data))
-            # Write CRC into the PE data
-            pe_data[88:92] = struct.pack('<I', pe_crc)
             
-            # Re-write PE array (now with CRC) to primary PE location on disk
+            # Re-write PE array to primary PE location on disk
             g.seek(hdr_off * 512)
             g.write(bytes(pe_data))
             g.flush()
@@ -752,10 +747,7 @@ def patch_mbr(disk):
             backup_pe_sectors = (hdr_ents * hdr_entsz + SECTOR - 1) // SECTOR
             backup_pe_lba = backup_alt_lba - backup_pe_sectors
             
-            # Update the PE CRC field within the primary PE copy (pe_data) at offset 88
-            struct.pack_into('<I', pe_data, 88, pe_crc)
-            
-            # Write the updated primary PE to the backup PE location
+            # Write the primary PE to the backup PE location
             # (Backup PE must match primary PE data)
             g.seek(backup_pe_lba * 512)
             g.write(bytes(pe_data))
