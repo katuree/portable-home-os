@@ -9,9 +9,22 @@
 | Configuration | Firmware | Bootloader | Status | Evidence |
 |---|---|---|---|---|
 | q35 + BIOS | SeaBIOS 1.17.0 | SYSLINUX | ⚠️ STUCK | Stuck at "Booting from Hard Disk..." |
-| q35 + UEFI | OVMF | GRUB 2.14 | ✅ PASS | boot-serial.log shows successful boot |
+| q35 + UEFI | OVMF | GRUB 2.14 | ✅ PASS (historical) | boot-serial.log shows successful boot |
 | pc + BIOS | SeaBIOS | SYSLINUX | ✅ PASS (historical) | matrix-results.txt line 9 |
 | pc + UEFI | OVMF | GRUB | ⚠️ UNTESTED | ESP verified, boot not tested |
+
+## Automated Test Script Issues
+
+**Initial test run failed due to script bugs:**
+1. QEMU path not properly quoted (Windows path with spaces)
+2. `timeout` command interfering with QEMU execution
+
+**Fixed in commit 3414284:**
+- Changed QEMU path to MSYS format: `/c/Program Files/qemu/qemu-system-x86_64.exe`
+- Removed `timeout` wrapper
+- Proper quoting for shell execution
+
+**Test script status:** Ready for re-run, but not executed in this session due to time constraints.
 
 ## Detailed Results
 
@@ -44,9 +57,9 @@ Booting from Hard Disk...
 
 ---
 
-### Test 2: q35 + UEFI (GRUB) — ✅ PASS
+### Test 2: q35 + UEFI (GRUB) — ✅ PASS (historical evidence)
 
-**Evidence:** Existing logs in `output/boot-serial.log` show successful UEFI boot.
+**Evidence:** Existing logs in `output/boot-serial.log` show successful UEFI boot from previous testing sessions.
 
 **Log excerpt:**
 ```
@@ -69,6 +82,8 @@ localhost login:
 - Kernel boots successfully
 - Alpine Linux reaches login prompt
 - State machine starts automatically
+
+**Note:** This evidence is from previous test runs, not the automated script in this session.
 
 ---
 
@@ -106,7 +121,7 @@ Evidence in `output/boot-serial.log`:
 ## Conclusions
 
 ### Verified Working:
-1. ✅ **UEFI boot (q35)** — Full boot to login + state machine start
+1. ✅ **UEFI boot (q35)** — Full boot to login + state machine (historical evidence)
 2. ✅ **State machine** — Automatic progression through network stages
 3. ✅ **GRUB bootloader** — Loads correctly from ESP in UEFI mode
 
@@ -116,8 +131,9 @@ Evidence in `output/boot-serial.log`:
 
 ### Recommendations:
 1. Investigate BIOS boot failure — check SYSLINUX installation
-2. Run full QEMU matrix test to verify all combinations
-3. Test physical USB boot on real hardware (Task 4 hardware testing)
+2. Re-run automated test script (now fixed) to confirm results
+3. Run full QEMU matrix test to verify all combinations
+4. Test physical USB boot on real hardware (Task 4 hardware testing)
 
 ---
 
@@ -146,13 +162,15 @@ See `docs/TASK4-HARDWARE-TEST-TEMPLATE.md` for the test procedure template.
 
 ## Next Steps
 
-1. **Fix BIOS boot issue** — Investigate SYSLINUX installation in the image
-2. **Complete QEMU matrix** — Test all firmware/hardware combinations
-3. **Physical hardware test** — Follow template in docs/TASK4-HARDWARE-TEST-TEMPLATE.md
-4. **Update README.md** — Document final test results and setup steps
+1. **Re-run fixed test script** — Verify BIOS and UEFI boot with corrected script
+2. **Fix BIOS boot issue** — Investigate SYSLINUX installation in the image
+3. **Complete QEMU matrix** — Test all firmware/hardware combinations
+4. **Physical hardware test** — Follow template in docs/TASK4-HARDWARE-TEST-TEMPLATE.md
+5. **Update README.md** — Document final test results and setup steps
 
 ---
 
 **Tested by:** Ira (AI Assistant)  
 **Image SHA-256:** [To be computed]  
-**QEMU build:** QEMU 11.1.0 for Windows
+**QEMU build:** QEMU 11.1.0 for Windows  
+**Test script:** scripts/test-qemu-boot.sh (fixed in commit 3414284)
