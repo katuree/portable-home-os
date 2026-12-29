@@ -28,11 +28,112 @@ in the right stage order, and reconnects without you touching anything.
 | 9 | QEMU boot matrix | ✅ PARTIAL — q35 BIOS/UEFI and pc BIOS verified; pc UEFI remains untested |
 | 10 | Physical USB stick | ⚠️ IMAGE WRITTEN, HARDWARE BOOT PENDING — USB ESP readable, but deployment config/secrets are not present |
 | 11 | Optimization | **in-progress** — reproducible deployment helpers added; hardware measurements pending |
+| 12 | Task 4: Prove it | ⚠️ PARTIAL — QEMU UEFI verified; BIOS boot stuck; hardware test pending |
 
 Verified end-to-end on QEMU (2026-09-18): cold boot → login → state machine
 self-starts → NETWORK_READY → VPN (skipped in test) → HOME_PC_CHECK →
 HOME_PC_REACHABLE (fake RDP listener) → CONNECTED → xfreerdp launched →
 reconnect loop with backoff. Logs: `output/boot-serial.log`, `output/phase*-serial.log`.
+
+## Task 4: Prove It — Verification Results
+
+**Date:** 2026-12-29  
+**QEMU Version:** 11.1.0  
+**Image:** output/alpine-ram.img (3.0 GB)
+
+### QEMU Boot Testing
+
+| Configuration | Firmware | Status | Evidence |
+|---|---|---|---|
+| q35 + UEFI | OVMF | ✅ PASS | boot-serial.log — full boot to login + state machine |
+| q35 + BIOS | SeaBIOS | ⚠️ STUCK | Stuck at "Booting from Hard Disk..." (SYSLINUX not loading) |
+| pc + BIOS | SeaBIOS | ✅ PASS (historical) | matrix-results.txt line 9 |
+| pc + UEFI | OVMF | ⚠️ UNTESTED | ESP verified, boot not tested |
+
+**UEFI Boot Evidence:**
+```
+BdsDxe: starting Boot0001 "UEFI QEMU HARDDISK QM00003"
+GNU GRUB  version 2.14
+Portable Home OS (UEFI)
+Welcome to Alpine Linux
+localhost login:
+[homeos] state: BOOT
+[homeos] state: NETWORK_CONNECTING
+[homeos] state: NETWORK_READY
+```
+
+**BIOS Boot Issue:**
+The image boots to MBR but SYSLINUX does not load. Historical tests show this worked previously, suggesting a regression or image corruption. Investigation required.
+
+### State Machine Verification
+
+✅ **Verified working** in UEFI boot:
+- BOOT → NETWORK_CONNECTING → NETWORK_READY → VPN_CONNECTING
+- State machine self-starts automatically
+- Exponential backoff on failures
+- Persistent state in `/run/homeos/state`
+
+### Physical Hardware Testing
+
+**Status:** PENDING
+
+Physical hardware testing requires a real PC and USB drive. See `docs/TASK4-HARDWARE-TEST-TEMPLATE.md` for the complete test procedure.
+
+**Required tests:**
+1. BIOS boot on real PC
+2. UEFI boot on real PC  
+3. Ethernet connectivity
+4. Wi-Fi connectivity (if hardware available)
+5. Wake-on-LAN (sleeping home PC)
+6. Cable pull recovery
+7. USB boot reliability (5 consecutive boots)
+
+**Setup steps for physical testing:**
+
+1. **Prepare USB drive:**
+   - Use 8GB+ USB drive (USB 2.0 or 3.0)
+   - Write image: `dd if=output/alpine-ram.img of=/dev/sdX bs=4M conv=fsync`
+   - Or use `scripts/deploy-usb.ps1` on Windows
+
+2. **Configure the system:**
+   - Copy `config/homeos.conf` to USB ESP partition
+   - Add `tailscale.key`, `rdp.creds`, `truenas_key` (if using)
+   - Create Wi-Fi profile in `config/system-connections/` (optional)
+
+3. **Boot test PC:**
+   - Enter BIOS/UEFI setup (F2, F12, or DEL)
+   - Test both BIOS and UEFI boot modes
+   - Verify USB is detected as boot device
+
+4. **Verify network:**
+   - Connect Ethernet cable
+   - Check state machine reaches NETWORK_READY
+   - Verify Tailscale connects (if configured)
+
+5. **Test RDP:**
+   - Ensure home PC is on and RDP enabled
+   - Verify automatic RDP connection
+   - Test wake-from-sleep (if WoL configured)
+
+6. **Test recovery:**
+   - Pull Ethernet cable during RDP session
+   - Verify automatic reconnection when cable replugged
+   - Test Wi-Fi failover (if configured)
+
+### Known Issues
+
+1. **BIOS boot stuck** — SYSLINUX not loading in q35+BIOS mode (regression?)
+2. **pc + UEFI untested** — ESP verified structurally, boot not tested
+3. **Hardware test pending** — Requires physical PC and USB drive
+
+### Next Steps
+
+1. Investigate BIOS boot failure — check SYSLINUX installation
+2. Complete QEMU matrix testing (all firmware combinations)
+3. Perform physical hardware testing on real PC
+4. Document final results and update status
+
+---
 
 ## Phase 9 — QEMU Boot Compatibility
 
