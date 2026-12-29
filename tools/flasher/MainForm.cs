@@ -186,32 +186,59 @@ namespace HomeOSFlasher
 
         private bool IsBootDisk(string deviceId)
         {
-            // Check if this disk contains the system/boot partition
             try
             {
-                ManagementObjectSearcher partitionSearcher = new ManagementObjectSearcher(
-                    $"ASSOCIATORS OF {{Win32_DiskDrive.DeviceID='{deviceId}'}} WHERE AssocClass = Win32_DiskDriveToDiskPartition");
+                // Use WMI to check if this disk has IsBoot or IsSystem attribute set
+                ManagementObjectSearcher searcher = new ManagementObjectSearcher(
+                    $"SELECT * FROM Win32_DiskDrive WHERE DeviceID='{deviceId}'");
                 
-                foreach (ManagementObject partition in partitionSearcher.Get())
+                foreach (ManagementObject drive in searcher.Get())
                 {
-                    ManagementObjectSearcher logicalDiskSearcher = new ManagementObjectSearcher(
-                        $"ASSOCIATORS OF {{Win32_DiskPartition.DeviceID='{partition["DeviceID"]}'}} WHERE AssocClass = Win32_LogicalDiskToPartition");
+                    // Check if this disk is marked as boot or system disk
+                    // Win32_DiskDrive doesn't have IsBoot/IsSystem directly,
+                    // but we can check if any partition on this disk is marked as boot/system
                     
-                    foreach (ManagementObject logicalDisk in logicalDiskSearcher.Get())
+                    ManagementObjectSearcher partitionSearcher = new ManagementObjectSearcher(
+                        $"ASSOCIATORS OF {{Win32_DiskDrive.DeviceID='{deviceId}'}} WHERE AssocClass = Win32_DiskDriveToDiskPartition");
+                    
+                    foreach (ManagementObject partition in partitionSearcher.Get())
                     {
-                        if (logicalDisk["SystemName"] != null)
+                        // Check Win32_DiskPartition for boot indicator
+                        bool isBootPartition = Convert.ToBoolean(partition["BootPartition"]);
+                        
+                        if (isBootPartition)
                         {
-                            return true; // This disk has a system partition
+                            return true; // This disk has a boot partition
+                        }
+                        
+                        // Also check if this partition contains the system page file or crash dump
+                        ManagementObjectSearcher logicalDiskSearcher = new ManagementObjectSearcher(
+                            $"ASSOCIATORS OF {{Win32_DiskPartition.DeviceID='{partition["DeviceID"]}'}} WHERE AssocClass = Win32_LogicalDiskToPartition");
+                        
+                        foreach (ManagementObject logicalDisk in logicalDiskSearcher.Get())
+                        {
+                            string systemName = logicalDisk["SystemName"]?.ToString();
+                            if (!string.IsNullOrEmpty(systemName))
+                            {
+                                // This disk has a logical drive with a drive letter
+                                // Check if it's the system drive (usually C:)
+                                if (systemName.Equals("C:", StringComparison.OrdinalIgnoreCase))
+                                {
+                                    return true;
+                                }
+                            }
                         }
                     }
                 }
+                
+                return false;
             }
-            catch
+            catch (Exception ex)
             {
-                // If we can't determine, assume it's not boot disk
+                // If we can't determine, assume it IS a boot disk (fail-safe)
+                Console.WriteLine($"Error checking if {deviceId} is boot disk: {ex.Message}");
+                return true; // Fail-safe: refuse to write if uncertain
             }
-            
-            return false;
         }
 
         private void CboUSBDrive_SelectedIndexChanged(object sender, EventArgs e)
