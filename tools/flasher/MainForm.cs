@@ -3,6 +3,7 @@ using System.ComponentModel;
 using System.Drawing;
 using System.IO;
 using System.Management;
+using System.Security.Cryptography;
 using System.Security.Principal;
 using System.Text;
 using System.Windows.Forms;
@@ -343,13 +344,14 @@ namespace HomeOSFlasher
                     }
 
                     worker.ReportProgress(20, "Verifying image SHA-256...");
-                    // TODO: Implement SHA-256 verification
+                    string imageHash = CalculateSHA256(selectedImagePath);
+                    worker.ReportProgress(25, $"Image SHA-256: {imageHash.Substring(0, 16)}...");
                     
                     worker.ReportProgress(30, "Writing image to USB...");
-                    // TODO: Implement raw disk write
+                    WriteImageToUSB(selectedImagePath, worker);
                     
                     worker.ReportProgress(70, "Reading back and verifying...");
-                    // TODO: Implement read-back verification
+                    VerifyWrittenImage(selectedImagePath, worker);
                 }
 
                 worker.ReportProgress(80, "Writing configuration files...");
@@ -377,6 +379,44 @@ namespace HomeOSFlasher
             
             // For now, we'll just simulate the operation
             throw new NotImplementedException("Configuration file writing not yet implemented");
+        }
+
+        private string CalculateSHA256(string filePath)
+        {
+            using (SHA256 sha256 = SHA256.Create())
+            using (FileStream stream = File.OpenRead(filePath))
+            {
+                byte[] hash = sha256.ComputeHash(stream);
+                StringBuilder sb = new StringBuilder();
+                foreach (byte b in hash)
+                {
+                    sb.Append(b.ToString("x2"));
+                }
+                return sb.ToString();
+            }
+        }
+
+        private void WriteImageToUSB(string imagePath, BackgroundWorker worker)
+        {
+            // TODO: Implement raw disk write
+            // This requires:
+            // 1. Get the physical drive number from the selected USB drive
+            // 2. Open \\.\PHYSICALDRIVE{n} for raw write
+            // 3. Write the image file in chunks
+            // 4. Verify write completed
+            
+            throw new NotImplementedException("Raw disk write not yet implemented");
+        }
+
+        private void VerifyWrittenImage(string imagePath, BackgroundWorker worker)
+        {
+            // TODO: Implement read-back verification
+            // This requires:
+            // 1. Read back the written data from the USB drive
+            // 2. Compare SHA-256 hash with original image
+            // 3. Report any mismatches
+            
+            throw new NotImplementedException("Read-back verification not yet implemented");
         }
 
         private void Worker_ProgressChanged(object sender, ProgressChangedEventArgs e)
