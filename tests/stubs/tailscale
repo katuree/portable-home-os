@@ -1,0 +1,7 @@
+#!/bin/sh
+# Stub: tailscale — 'up' succeeds; 'ip -4' outputs $TS_IP (empty = not up)
+case "$1" in
+  up) exit 0 ;;
+  ip) [ -n "${TS_IP:-}" ] && echo "$TS_IP"; exit 0 ;;
+esac
+exit 0

@@ -1,0 +1,4 @@
+#!/bin/sh
+# Stub: nmcli — outputs device states from $NMCLI_OUT (file, one per line)
+[ -f "${NMCLI_OUT:-/dev/null}" ] && cat "$NMCLI_OUT"
+exit 0

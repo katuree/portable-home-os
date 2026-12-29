@@ -1,16 +1,39 @@
 #!/bin/sh
 # homeos-init — Portable Home OS state machine supervisor.
-# BOOT -> NETWORK -> VPN -> HOME_PC_CHECK -> REMOTE_DESKTOP -> CONNECTED
+# BOOT -> NETWORK -> VPN -> HOME_PC_CHECK -> CONNECTED -> REMOTE_DESKTOP (loop)
 # Every failure retries its own stage forever with backoff; never fatal.
+# When an RDP session ends (logout, crash, or the PC fell asleep) control
+# returns to HOME_PC_CHECK so Wake-on-LAN runs again.
 # Runs under OpenRC (homeos-init service) as PID 1's supervised child.
+#
+# Test hook: set HOMEOS_LIB_MODE=1 and *source* this file to get the stage
+# functions without starting the supervisor (used by tests/run-tests.sh).
 
-CONF=/etc/homeos/homeos.conf
-STATE=/run/homeos/state
-RDP_CREDS=/etc/homeos/rdp.creds   # file with USER= and PASS= lines (0600, on USB)
-UI_LOG=/dev/console
-LOGDIR=/var/log/homeos
+# ---------- paths (env-overridable for tests; defaults are production) ----------
+CONF=${HOMEOS_CONF:-/etc/homeos/homeos.conf}
+STATE_DIR=${HOMEOS_STATE_DIR:-/run/homeos}
+STATE=$STATE_DIR/state
+RDP_CREDS=${HOMEOS_RDP_CREDS:-/etc/homeos/rdp.creds}   # file with RDP_USER=/RDP_PASS= lines (0600, on USB)
+TSKEY=${HOMEOS_TS_KEY:-/etc/homeos/tailscale.key}      # Tailscale auth key (on USB)
+TS_BIN=${HOMEOS_TS_BIN:-/usr/bin/tailscale}
+WOL_BIN=${HOMEOS_WOL_BIN:-/usr/bin/homeos-wol}
+UI_LOG=${HOMEOS_UI_LOG:-/dev/console}
+LOGDIR=${HOMEOS_LOG_DIR:-/var/log/homeos}
 LOGFILE="$LOGDIR/homeos.log"
-mkdir -p "$LOGDIR"
+# A session must last longer than this many seconds for the reconnect
+# backoff to reset (a session that long was a real desktop session, not a
+# failed connect). Default 60s per spec; overridable for fast tests.
+SESSION_RESET_SECS=${HOMEOS_SESSION_RESET_SECS:-60}
+
+mkdir -p "$LOGDIR" 2>/dev/null || true
+
+say() {
+  msg="[homeos] $*"
+  echo "$msg" > "$UI_LOG" 2>/dev/null || true
+  printf '%s %s\n' "$(date '+%Y-%m-%dT%H:%M:%S%z')" "$msg" >> "$LOGFILE" 2>/dev/null || true
+}
+set_state() { echo "$1" > "$STATE" 2>/dev/null; say "state: $1"; }
+
 # Mount the USB config/diagnostic partition before any state or log recording.
 # homeos-mount is intentionally invoked here because older images may not have
 # an OpenRC entry for it; without this call USB diagnostics cannot persist.
@@ -20,42 +43,8 @@ fi
 if [ -f "$LOGFILE" ] && [ "$(wc -c < "$LOGFILE" 2>/dev/null || echo 0)" -gt 524288 ]; then
   mv -f "$LOGFILE" "$LOGFILE.1" 2>/dev/null || true
 fi
-record_usb_logs() {
-  USBLOG=$(cat /run/homeos-usb-log-dir 2>/dev/null || true)
-  [ -n "$USBLOG" ] && [ -d "$USBLOG" ] || return 0
-  tmp="$USBLOG/.homeos-state.tmp"
-  {
-    date '+timestamp=%Y-%m-%dT%H:%M:%S%z'
-    echo "state=$(cat "$STATE" 2>/dev/null || echo BOOT)"
-    echo "network=$(cat /run/homeos/net 2>/dev/null || echo pending)"
-    echo "step=$(cat /run/homeos/step 2>/dev/null || true)"
-    echo "cmdline=$(cat /proc/cmdline 2>/dev/null || true)"
-    echo "kernel=$(uname -a 2>/dev/null || true)"
-    echo "usb_device=$(cat /run/homeos-usb-device 2>/dev/null || true)"
-    echo '--- mounts ---'
-    mount 2>/dev/null || true
-    echo '--- graphics ---'
-    ls -la /dev/dri /dev/fb0 2>&1 || true
-    echo '--- modules ---'
-    lsmod 2>/dev/null || true
-  } > "$tmp" 2>/dev/null && mv -f "$tmp" "$USBLOG/state.txt" 2>/dev/null || true
-  dmesg > "$USBLOG/dmesg.log" 2>/dev/null || true
-  cp -f "$LOGFILE" "$USBLOG/homeos.log" 2>/dev/null || true
-  cp -f /var/log/homeos/*.log "$USBLOG/" 2>/dev/null || true
-  sync
-}
-record_usb_logs
-(
-  while :; do sleep 3; record_usb_logs; done
-) &
-USB_LOGGER_PID=$!
-say() {
-  msg="[homeos] $*"
-  echo "$msg" > "$UI_LOG" 2>/dev/null || true
-  printf '%s %s\n' "$(date '+%Y-%m-%dT%H:%M:%S%z')" "$msg" >> "$LOGFILE" 2>/dev/null || true
-}
-set_state() { echo "$1" > "$STATE" 2>/dev/null; say "state: $1"; }
 
+# config: /etc/homeos/homeos.conf (normally copied from USB by homeos-mount)
 [ -r "$CONF" ] && . "$CONF"
 
 HOME_PC_ADDRESS=${HOME_PC_ADDRESS:-}
@@ -65,6 +54,18 @@ RECONNECT_BACKOFF_MAX=${RECONNECT_BACKOFF_MAX:-60}
 NET_RETRY_MIN=${NET_RETRY_MIN:-5}
 NET_RETRY_MAX=${NET_RETRY_MAX:-60}
 
+# ---------- FreeRDP client detection ----------
+# The image (Alpine, freerdp 3.31.0) provides /usr/bin/xfreerdp; Debian-style
+# packages provide /usr/bin/xfreerdp3. Use whichever the system actually has
+# instead of hardcoding one path.
+detect_rdp_bin() {
+  for c in xfreerdp3 xfreerdp; do
+    p=$(command -v "$c" 2>/dev/null) && [ -n "$p" ] && { echo "$p"; return 0; }
+  done
+  return 1
+}
+RDP_BIN=${HOMEOS_RDP_BIN:-$(detect_rdp_bin || true)}
+
 # ---------- status UI (framebuffer text console) ----------
 draw_status() {
   # Clear-ish banner on the console; xfreerdp will own the screen once connected.
@@ -72,8 +73,8 @@ draw_status() {
   {
     echo "  ===================  HOME OS  ==================="
     echo "  State:   $(cat "$STATE" 2>/dev/null)"
-    echo "  Network: $(cat /run/homeos/net 2>/dev/null || echo pending)"
-    echo "  VPN:     $(/usr/bin/tailscale ip -4 2>/dev/null || echo pending)"
+    echo "  Network: $(cat "$STATE_DIR/net" 2>/dev/null || echo pending)"
+    echo "  VPN:     $("$TS_BIN" ip -4 2>/dev/null || echo pending)"
     echo "  Home PC: ${HOME_PC_ADDRESS:-unset}"
     echo "  ================================================="
   } > "$UI_LOG" 2>/dev/null
@@ -84,9 +85,13 @@ wait_network() {
   set_state NETWORK_CONNECTING
   tries=0; delay=$NET_RETRY_MIN
   while true; do
-    # NetworkManager connected?
-    if command -v nmcli >/dev/null 2>&1 && nmcli -t -f DEVICE,STATE device status 2>/dev/null | grep -qE ': connected'; then
-      echo nmcli > /run/homeos/net
+    # NetworkManager connected? `nmcli -t -f DEVICE,STATE device status`
+    # prints terse lines like "eth0:connected" — match ':connected$' and
+    # ignore lo, which is never the uplink.
+    if command -v nmcli >/dev/null 2>&1 && \
+       nmcli -t -f DEVICE,STATE device status 2>/dev/null \
+       | grep -v '^lo:' | grep -qE ':connected$'; then
+      echo nmcli > "$STATE_DIR/net"
       set_state NETWORK_READY; return 0
     fi
     # Fallback: manual link+DHCP on first ethernet (headless, no NM connection)
@@ -95,7 +100,7 @@ wait_network() {
       [ "$d" = "lo" ] && continue
       ip link set "$d" up 2>/dev/null
       if udhcpc -i "$d" -n -q -t 5 >/dev/null 2>&1; then
-        echo "$d via udhcpc" > /run/homeos/net
+        echo "$d via udhcpc" > "$STATE_DIR/net"
         set_state NETWORK_READY; return 0
       fi
     done
@@ -115,17 +120,15 @@ wait_vpn() {
     say "HOMEOS_SKIP_VPN=1 — VPN stage bypassed (dev mode)"
     set_state VPN_READY; return 0
   fi
-  # auth key file on USB (/etc/homeos is mounted from USB config partition)
-  TSKEY=/etc/homeos/tailscale.key
   tries=0
   while true; do
     if [ -s "$TSKEY" ]; then
       KEY=$(cat "$TSKEY")
-      /usr/bin/tailscale up --authkey="$KEY" --ssh=false >/dev/null 2>&1
+      "$TS_BIN" up --authkey="$KEY" --ssh=false >/dev/null 2>&1
     else
-      /usr/bin/tailscale up >/dev/null 2>&1
+      "$TS_BIN" up >/dev/null 2>&1
     fi
-    TSIP=$(/usr/bin/tailscale ip -4 2>/dev/null | head -1)
+    TSIP=$("$TS_BIN" ip -4 2>/dev/null | head -1)
     if [ -n "$TSIP" ]; then
       say "tailscale ip: $TSIP"
       set_state VPN_READY; return 0
@@ -150,7 +153,7 @@ wait_homepc() {
     if [ "${HOME_PC_WOL:-1}" = "1" ] && [ -n "${HOME_PC_MAC:-}" ] \
        && [ $((tries % 6)) -eq 0 ]; then
       say "home PC not answering — sending Wake-on-LAN (${HOME_PC_MAC})"
-      /usr/bin/homeos-wol "$HOME_PC_MAC" "$HOME_PC_ADDRESS" 2>&1 | while read -r l; do say "$l"; done
+      "$WOL_BIN" "$HOME_PC_MAC" "$HOME_PC_ADDRESS" 2>&1 | while read -r l; do say "$l"; done
       sleep "${HOME_PC_WAKE_WAIT:-40}"   # give it time to boot
     fi
     printf '  HOME PC OFFLINE / Retry #%d\n' "$tries" > "$UI_LOG" 2>/dev/null
@@ -158,44 +161,90 @@ wait_homepc() {
   done
 }
 
-# ---------- stage 4: remote desktop loop ----------
+# ---------- stage 4: one remote desktop session ----------
+# Runs the FreeRDP client once and returns when it exits. The supervisor loop
+# in main sends us back to wait_homepc, so Wake-on-LAN runs again if the PC
+# fell asleep during the session.
+#
+# Security/robustness rules (do not regress):
+#   - Password goes in via stdin (/from-stdin), NEVER /p: — argv is readable
+#     by every process via /proc.
+#   - /cert:tofu always. NEVER /cert:ignore.
+#   - No +auto-reconnect: the client must EXIT on disconnect so the state
+#     machine can re-probe and re-send WoL; internal reconnect would sit
+#     forever against a sleeping PC.
 run_rdp() {
   set_state REMOTE_DESKTOP_START
-  delay=$RECONNECT_DELAY
-  while true; do
-    # The dashboard can pause the remote session without powering off the OS.
-    if [ -e /run/homeos/logout ]; then
-      set_state LOGGED_OUT
-      sleep 2
-      continue
-    fi
-    if [ -r "$RDP_CREDS" ]; then . "$RDP_CREDS"; fi
-    # FreeRDP 3: /g: pass via pass:file? Use /u /p from env; NLA on, TOFU cert.
-    /usr/bin/xfreerdp3 /v:"$HOME_PC_ADDRESS:$HOME_PC_RDP_PORT" \
-        /u:"$RDP_USER" /p:"$RDP_PASS" \
-        /f /gfx:rfx /network:auto +auto-reconnect \
-        /sec-nla /cert:tofu /size:1920x1080 /bpp:32 2>>/var/log/homeos/rdp.err
-    rc=$?
-    say "rdp client exited rc=$rc; reconnect in ${delay}s"
-    sleep "$delay"
-    delay=$((delay*2)); [ "$delay" -gt "$RECONNECT_BACKOFF_MAX" ] && delay=$RECONNECT_BACKOFF_MAX
-  done
+  if [ -z "$RDP_BIN" ]; then
+    say "no FreeRDP client found (looked for xfreerdp3, xfreerdp) — cannot start RDP"
+    RDP_SESSION_SECS=0
+    return 127
+  fi
+  if [ -r "$RDP_CREDS" ]; then . "$RDP_CREDS"; fi
+  RDP_T0=$(date +%s)
+  printf '%s\n' "${RDP_PASS:-}" | "$RDP_BIN" \
+      /v:"$HOME_PC_ADDRESS" /port:"$HOME_PC_RDP_PORT" \
+      /u:"${RDP_USER:-}" /from-stdin \
+      /f /gfx:rfx /network:auto \
+      /sec-nla /cert:tofu /size:1920x1080 /bpp:32 \
+      2>>"$LOGDIR/rdp.err"
+  rc=$?
+  RDP_SESSION_SECS=$(( $(date +%s) - RDP_T0 ))
+  say "rdp client exited rc=$rc after ${RDP_SESSION_SECS}s"
+  return "$rc"
 }
 
+# ---------- USB diagnostics logger ----------
+record_usb_logs() {
+  USBLOG=$(cat /run/homeos-usb-log-dir 2>/dev/null || true)
+  [ -n "$USBLOG" ] && [ -d "$USBLOG" ] || return 0
+  tmp="$USBLOG/.homeos-state.tmp"
+  {
+    date '+timestamp=%Y-%m-%dT%H:%M:%S%z'
+    echo "state=$(cat "$STATE" 2>/dev/null || echo BOOT)"
+    echo "network=$(cat "$STATE_DIR/net" 2>/dev/null || echo pending)"
+    echo "step=$(cat "$STATE_DIR/step" 2>/dev/null || true)"
+    echo "cmdline=$(cat /proc/cmdline 2>/dev/null || true)"
+    echo "kernel=$(uname -a 2>/dev/null || true)"
+    echo "usb_device=$(cat /run/homeos-usb-device 2>/dev/null || true)"
+    echo '--- mounts ---'
+    mount 2>/dev/null || true
+    echo '--- graphics ---'
+    ls -la /dev/dri /dev/fb0 2>&1 || true
+    echo '--- modules ---'
+    lsmod 2>/dev/null || true
+  } > "$tmp" 2>/dev/null && mv -f "$tmp" "$USBLOG/state.txt" 2>/dev/null || true
+  dmesg > "$USBLOG/dmesg.log" 2>/dev/null || true
+  cp -f "$LOGFILE" "$USBLOG/homeos.log" 2>/dev/null || true
+  cp -f /var/log/homeos/*.log "$USBLOG/" 2>/dev/null || true
+  sync
+}
+
+# ---------- test hook ----------
+if [ "${HOMEOS_LIB_MODE:-0}" = "1" ]; then
+  # Sourced by tests/run-tests.sh: functions are defined, supervisor not started.
+  return 0 2>/dev/null || exit 0
+fi
+
 # ---------- main ----------
-mkdir -p /run/homeos
+mkdir -p "$STATE_DIR"
 set_state BOOT
 
-# config: /etc/homeos/homeos.conf (normally copied from USB by homeos-mount)
-[ -r /etc/homeos/homeos.conf ] && . /etc/homeos/homeos.conf
+record_usb_logs
+(
+  while :; do sleep 3; record_usb_logs; done
+) &
+USB_LOGGER_PID=$!
+cleanup() { kill "$USB_LOGGER_PID" 2>/dev/null || true; }
+trap cleanup EXIT
+trap 'cleanup; exit 143' INT TERM
+
 # resolve home PC address (tailnet fallback)
-HOME_PC_ADDRESS=${HOME_PC_ADDRESS:-}
 if [ -z "$HOME_PC_ADDRESS" ] || [ "$HOME_PC_ADDRESS" = "home-pc" ]; then
   HOME_PC_ADDRESS=${HOME_PC_TAILNET_IP:-$HOME_PC_ADDRESS}
 fi
-HOME_PC_RDP_PORT=${HOME_PC_RDP_PORT:-3389}
 
-if [ "$HOMEOS_RECOVERY" = "1" ]; then
+if [ "${HOMEOS_RECOVERY:-0}" = "1" ]; then
   set_state RECOVERY
   say "recovery shell"
   exec /bin/sh
@@ -204,6 +253,28 @@ fi
 wait_network
 wait_vpn
 draw_status
-wait_homepc
-set_state CONNECTED
-run_rdp
+
+# ---------- supervisor loop ----------
+# Every RDP exit returns to HOME_PC_CHECK so Wake-on-LAN runs again. Backoff
+# doubles after quick failures and resets after a session longer than
+# SESSION_RESET_SECS (a real session just ended — reconnect fast).
+backoff=$RECONNECT_DELAY
+while true; do
+  # Dashboard pause: the logout button holds the stick here until reconnect.
+  if [ -e "$STATE_DIR/logout" ]; then
+    set_state LOGGED_OUT
+    sleep 2
+    continue
+  fi
+  wait_homepc
+  set_state CONNECTED
+  run_rdp
+  if [ "$RDP_SESSION_SECS" -gt "$SESSION_RESET_SECS" ]; then
+    backoff=$RECONNECT_DELAY          # real session — reset backoff
+  else
+    backoff=$((backoff * 2))
+    [ "$backoff" -gt "$RECONNECT_BACKOFF_MAX" ] && backoff=$RECONNECT_BACKOFF_MAX
+  fi
+  say "session ended; back to HOME_PC_CHECK (next probe in ${backoff}s)"
+  sleep "$backoff"
+done

@@ -1,0 +1,4 @@
+#!/bin/sh
+# Stub: homeos-wol — records invocations to $WOL_LOG (default $STUB_DIR/wol.log)
+echo "wol $*" >> "${WOL_LOG:-${STUB_DIR:-/tmp}/wol.log}"
+exit 0

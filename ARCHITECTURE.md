@@ -72,7 +72,7 @@ What lives where (must-know answers):
 - **Network:** NetworkManager (headless, `no-logs` to RAM). Wired DHCP automatic. Wi-Fi via pre-placed config file `wifi.conf` (SSID + PSK, file on USB, not in source). Retry loop forever with backoff (5s→60s cap).
 - **VPN/overlay:** **Tailscale** (chosen; see §6). Starts after network ready, `tailscale up --ssh=false`, retry on failure.
 - **Reachability probe:** `ping` + TCP probe of the home PC's Tailscale IP:port; retry every 10s forever, never fatal.
-- **Remote desktop:** FreeRDP `xfreerdp` → full-screen to `HOME_PC_ADDRESS:3389` over Tailscale. Credentials via FreeRDP `pass:` from a protected file read at runtime (never in the image), NLA on, TLS verification on. Reconnect loop with delay (`RECONNECT_DELAY=5`), crash-restart with exponential backoff (max 60s) to avoid tight loops.
+- **Remote desktop:** FreeRDP `xfreerdp` (runtime-detected: `xfreerdp3` or `xfreerdp`) → full-screen to `HOME_PC_ADDRESS:3389` over Tailscale. Credentials via FreeRDP `/from-stdin` (password piped in, never in argv), read from a protected file at runtime (never in the image), NLA on, TLS verification on (`/cert:tofu`). Reconnect loop with delay (`RECONNECT_DELAY=5`), crash-restart with exponential backoff (max 60s) to avoid tight loops; backoff resets after a session lasting >60s, and every client exit returns to HOME_PC_CHECK so Wake-on-LAN re-runs.
 - **Status UI:** framebuffer console UI (`homeos-ui`, a tiny C/shell+fb or Weston-free direct-fb renderer) drawn during connect phases; once xfreerdp grabs the screen it *is* the desktop. Recovery: GRUB entry + runtime hotkey documented in README.
 | **Recovery:** boot param `homeos.recovery=1` (GRUB menu option, press `e` or pick entry 2) → drops to local shell with all diagnostics (`homeos-status`, `homeos-log`).
 | **homeos-mount.sh behavior:** mounts the FIRST FAT32 partition containing `homeos.conf` (checks `/dev/sdb1`, `/dev/sdc1`, `/dev/sda1`, `/dev/vda1`, `/dev/mmcblk0p1` in order). On a single-disk boot (USB stick = `/dev/sda`), this mounts the ESP (`/dev/sda1`). Config files (`tailscale.key`, `rdp.creds`, `truenas_key`, `system-connections/`) live on the ESP root. The ESP is partition 1 of the image — it's not a separate physical partition.
@@ -104,7 +104,7 @@ Home PC is Windows. RDP gives best perceived latency/quality (gfx pipeline, comp
 - RustDesk = best fallback if Windows Home (no RDP server). **Documented as Plan B in HOME-PC-SETUP.md.** (Note: this dev machine is Win11 **Pro N**, so RDP server exists; final home-PC edition must be confirmed by the setup guide checklist.)
 - SPICE/VNC = worse over WAN, needs extra server install. Rejected for v1.
 
-FreeRDP flags (v1 defaults, tuned in Phase 11): `/f` fullscreen, `+auto-reconnect`, `/network:auto`, `/gfx:rfx` fallback h264, `/sec-nla`, `/cert:tofu` (trust-on-first-use — not "ignore certs").
+FreeRDP flags (v1 defaults, tuned in Phase 11; reworked for the single-loop supervisor): `/f` fullscreen, `/network:auto`, `/gfx:rfx` fallback h264, `/sec-nla`, `/cert:tofu` (trust-on-first-use — not "ignore certs"), `/from-stdin` for the password. No `+auto-reconnect`: the client exits on disconnect so the state machine can re-probe and re-send WoL.
 
 ## 8. Build environment (non-WSL, reproducible)
 

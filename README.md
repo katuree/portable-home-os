@@ -75,9 +75,9 @@ BIOS/UEFI → GRUB → vmlinuz + initramfs → Alpine (sys root on USB)
                                               │
         ┌──────────┬──────────────┬───────────┴──────────────┐
      NETWORK      VPN(Tailscale)  HOME_PC_CHECK         REMOTE_DESKTOP
-     udhcpc/NM    authkey from    nc probe port 3389    homeos-rdp → xfreerdp
-     + WiFi       /etc/homeos/                          (forever-retry, backoff)
-     profiles     tailscale.key
+     udhcpc/NM    authkey from    nc probe port 3389    homeos-init → xfreerdp
+     + WiFi       /etc/homeos/                          (exits back to
+     profiles     tailscale.key                          HOME_PC_CHECK/WoL)
 ```
 
 Every stage is idempotent and retries forever — that's the entire design:
@@ -115,11 +115,9 @@ Secrets on the stick (chmod 600 once copied to /etc/homeos):
 
 | File | Installed as | Role |
 |---|---|---|
-| `services/homeos-init.sh` | `/usr/bin/homeos-init` | state machine supervisor |
+| `services/homeos-init.sh` | `/usr/bin/homeos-init` | state machine supervisor (includes the RDP session loop) |
 | `services/homeos-init.openrc` | `/etc/init.d/homeos-init` | openrc glue (need net) |
 | `services/homeos-mount.sh` | `/usr/bin/homeos-mount` | mount USB config partition → /etc/homeos |
-| `services/homeos-rdp.sh` | `/usr/bin/homeos-rdp` | xfreerdp forever-loop |
-| `services/homeos-rdp.openrc` | `/etc/init.d/homeos-rdp` | openrc glue (need homeos-init) |
 
 ### Scripts (build + test harness)
 

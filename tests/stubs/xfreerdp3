@@ -1,0 +1,19 @@
+#!/bin/sh
+# Stub: xfreerdp[3] — records argv + stdin, sleeps $RDP_DUR seconds (real), exits $RDP_RC
+# argv log: $STUB_DIR/<name>.argv ; stdin: $STUB_DIR/<name>.stdin ; calls: $STUB_DIR/<name>.calls
+name=${0##*/}
+CALLS=${STUB_DIR:-/tmp}/$name.calls
+n=$(cat "$CALLS" 2>/dev/null || echo 0)
+n=$((n + 1))
+echo "$n" > "$CALLS"
+{ echo "--- call $n ---"; printf '%s\n' "$@"; } >> "${STUB_DIR:-/tmp}/$name.argv"
+hasstdin=0
+for a in "$@"; do case "$a" in /from-stdin) hasstdin=1 ;; esac; done
+# Capture stdin if /from-stdin present and stdin is a pipe (not tty)
+if [ "$hasstdin" = 1 ] && [ ! -t 0 ]; then
+  timeout 0.5 cat >> "${STUB_DIR:-/tmp}/$name.stdin" 2>/dev/null || true
+fi
+dur=$(cat "${RDP_DUR_FILE:-/dev/null}" 2>/dev/null || echo 0)
+[ "${dur:-0}" -gt 0 ] 2>/dev/null && "$REAL_SLEEP" "$dur"
+rc=$(cat "${RDP_RC_FILE:-/dev/null}" 2>/dev/null || echo 0)
+exit "$rc"

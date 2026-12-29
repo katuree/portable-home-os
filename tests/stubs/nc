@@ -1,0 +1,22 @@
+#!/bin/sh
+# Stub: nc — success/failure per $NC_PLAN ("7f,1s,7f,1s"; beyond sequence = succeed)
+# Parses plan into a sequence file, counts invocations, returns fail/success
+CNT=${NC_CNT_FILE:-${STUB_DIR:-/tmp}/nc.count}
+SEQ=${NC_SEQ_FILE:-${STUB_DIR:-/tmp}/nc.seq}
+n=$(cat "$CNT" 2>/dev/null || echo 0)
+n=$((n + 1))
+echo "$n" > "$CNT"
+if [ ! -f "$SEQ" ]; then
+  : > "$SEQ"
+  oldIFS=$IFS; IFS=,
+  for part in ${NC_PLAN:-1s}; do
+    num=${part%%[a-z]*}
+    case "$part" in *f) ch=f ;; *s) ch=s ;; *) ch=s ;; esac
+    i=0
+    while [ "$i" -lt "$num" ]; do printf '%s' "$ch" >> "$SEQ"; i=$((i+1)); done
+  done
+  IFS=$oldIFS
+fi
+ch=$(cut -c "$n" "$SEQ" 2>/dev/null)
+[ "$ch" = "f" ] && exit 1
+exit 0

@@ -1,8 +1,0 @@
-#!/sbin/openrc-run
-description="Portable Home OS RDP client loop"
-command="/usr/bin/homeos-rdp"
-command_background=true
-pidfile="/run/homeos-rdp.pid"
-depend() {
- need homeos-init
-}

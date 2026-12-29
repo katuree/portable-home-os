@@ -1,0 +1,4 @@
+#!/bin/sh
+# Stub: sleep — records duration to $SLEEP_LOG, near-instant (REAL_SLEEP micro-nap)
+echo "$1" >> "${SLEEP_LOG:-${STUB_DIR:-/tmp}/sleep.log}"
+"$REAL_SLEEP" 0.01 >/dev/null 2>&1 || true
