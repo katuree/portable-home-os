@@ -328,9 +328,8 @@ class GPTVerifier:
             with open(self.disk_path, "rb") as f:
                 f.seek(table_lba * SECTOR)
                 pt_raw = f.read(pt_size)
-            pt_crc_data = bytearray(pt_raw)
-            pt_crc_data[88:92] = b'\x00\x00\x00\x00'  # Zero PE CRC field before computing
-            pt_computed = crc32_gpt(bytes(pt_crc_data))
+            # GPT spec: hash the partition entry array unchanged (do NOT zero any bytes)
+            pt_computed = crc32_gpt(pt_raw)
             pt_stored = struct.unpack_from("<I", raw, 88)[0]  # PartitionEntriesCRC32 at offset 88
             if pt_stored == 0:
                 self.report("error", "Primary partition entry array CRC is 0 — was ZEROED (corruption)")
@@ -409,9 +408,8 @@ class GPTVerifier:
                 with open(self.disk_path, "rb") as f:
                     f.seek(bk_pt_lba * SECTOR)
                     pt_raw = f.read(pt_size)
-                pt_crc_data = bytearray(pt_raw)
-                pt_crc_data[88:92] = b'\x00\x00\x00\x00'  # Zero PE CRC field before computing
-                pt_computed = crc32_gpt(bytes(pt_crc_data))
+                # GPT spec: hash the partition entry array unchanged (do NOT zero any bytes)
+                pt_computed = crc32_gpt(pt_raw)
                 pt_stored = struct.unpack_from("<I", raw, 88)[0]  # PartitionEntriesCRC32 at offset 88
                 if pt_stored == 0:
                     self.report("error", "Backup partition entry array CRC is 0 — was ZEROED")

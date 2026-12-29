@@ -408,12 +408,9 @@ def write_valid_gpt_header(disk, table_lba, num_entries, entry_size):
         g.flush()
         os.fsync(g.fileno())
         
-        # Compute primary PE CRC — BUG 2 FIX: zero CRC field BEFORE computing,
-        # then write the CRC into the PE array AFTER computation.
-        pe_crc_data = bytearray(pe_data)
-        pe_crc_data[88:92] = b'\x00\x00\x00\x00'  # zero CRC field before CRC
-        pe_crc = _crc32(bytes(pe_crc_data))
-        # Now write CRC into the actual PE data (at offset 88)
+        # Compute primary PE CRC — GPT spec: hash the partition entry array unchanged
+        pe_crc = _crc32(bytes(pe_data))
+        # Write CRC into the actual PE data (at offset 88)
         pe_data[88:92] = struct.pack("<I", pe_crc)
         struct.pack_into("<I", hdr, 88, pe_crc)  # Update PE CRC in primary GPT header
         # Recompute primary GPT header CRC after PE CRC change
@@ -564,10 +561,8 @@ def patch_mbr(disk):
                 g.flush()
                 os.fsync(g.fileno())
                 
-                # Compute PE CRC — BUG 2 FIX: zero CRC field before computing
-                pe_crc_data = bytearray(pe_data)
-                pe_crc_data[88:92] = b'\x00\x00\x00\x00'
-                pe_crc = _crc32(bytes(pe_crc_data))
+                # Compute PE CRC — GPT spec: hash the partition entry array unchanged
+                pe_crc = _crc32(bytes(pe_data))
                 # Write CRC into the PE data
                 pe_data[88:92] = struct.pack("<I", pe_crc)
                 
@@ -722,10 +717,8 @@ def patch_mbr(disk):
             g.flush()
             os.fsync(g.fileno())
             
-            # Recompute primary PE CRC — BUG 2 FIX: zero CRC field before computing
-            pe_crc_data = bytearray(pe_data)
-            pe_crc_data[88:92] = b'\x00\x00\x00\x00'
-            pe_crc = _crc32(bytes(pe_crc_data))
+            # Recompute primary PE CRC — GPT spec: hash the partition entry array unchanged
+            pe_crc = _crc32(bytes(pe_data))
             # Write CRC into the PE data
             pe_data[88:92] = struct.pack('<I', pe_crc)
             
