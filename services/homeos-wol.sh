@@ -32,7 +32,7 @@ if [ ${#MACC} -eq 12 ]; then
   i=0
   while [ $i -lt 12 ]; do
     b=$(echo "$MACC" | cut -c$((i*2+1))-$((i*2+2)))
-    d=$((16#$b))
+    d=$(printf '%d' "0x$b")
     oct="$oct\\$(printf '%03o' "$d")"
     i=$((i+1))
   done

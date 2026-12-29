@@ -8,6 +8,10 @@ __pycache__/
 # Secrets — never commit
 tailscale.key
 rdp.creds
+truenas_key
+config/tailscale.key
+config/rdp.creds
+config/truenas_key
 
 # OVMF variable-store scratch images (regenerated per run by boot-probe etc.)
 *.fd

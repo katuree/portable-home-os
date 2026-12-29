@@ -57,5 +57,5 @@ sync
 echo "ESP_NEW_UUID=$(blkid -s UUID -o value $DEV1)"
 echo "== ensure rootfstab has ESP mounted at /boot/efi =="
 ESP_UUID=$(blkid -s UUID -o value $DEV1)
-grep -q "$ESP_UUID" /etc/fstab || echo "UUID=$ESP_UUID /boot/efi vfat noatime 0 2" >> /etc/fstab
+grep -q "$ESP_UUID" /etc/fstab || echo "UUID=$ESP_UUID /boot/efi vfat ro,noatime 0 2" >> /etc/fstab
 echo "ESP_REPAIR_DONE root=$ROOT_UUID esp=$ESP_UUID"

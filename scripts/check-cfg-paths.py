@@ -9,12 +9,15 @@ removable path \\EFI\\BOOT\\BOOTX64.EFI), so prefix=/boot/grub means GRUB seeks
 import hashlib, re, sys, os
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
-IMG = os.path.join(ROOT, "output", "alpine-ram.img")
+IMG = sys.argv[1] if len(sys.argv) > 1 else os.path.join(ROOT, "output", "alpine-ram.img")
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import esp_guard
-esp_guard.require(IMG, 2048, 409600)
+# Canonical ESP geometry written by mk_esp.py: 160 MiB at LBA 2048.
+P1_START = 2048
+P1_SECTORS = 327680
+esp_guard.require(IMG, P1_START, P1_SECTORS)
 
-f = open(IMG, "rb"); P1 = 2048 * 512
+f = open(IMG, "rb"); P1 = P1_START * 512
 f.seek(P1); bpb = f.read(512)
 spc = bpb[13] or 1
 reserved = int.from_bytes(bpb[14:16], "little"); fats = bpb[16]
@@ -45,6 +48,7 @@ def entries(buf):
         e = buf[i:i+32]
         if e[0] == 0: break
         if e[0] == 0xE5 or e[11] == 0x0F: continue  # deleted / LFN record
+        if e[0] == 0x2E and e[1] in (0x20, 0x2E): continue  # . / ..
         nm = dname(e)
         if nm in (".", ".."):
             yield nm, e[11], 0, 0, True

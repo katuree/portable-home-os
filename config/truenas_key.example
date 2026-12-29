@@ -1,0 +1,2 @@
+# Place the actual private SSH key here as config/truenas_key.
+# It must authenticate to the configured WOL_TRUENAS_SSH host.

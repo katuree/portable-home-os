@@ -44,7 +44,7 @@ mkdir -p /mnt/root && mount ${DEV}2 /mnt/root
 cp -a /work/root/. /mnt/root/
 cat > /mnt/root/etc/fstab <<EOF
 UUID=$NEW_ROOT_UUID  /          ext4  defaults  0 1
-UUID=$NEW_ESP_UUID   /boot/efi  vfat  noatime   0 2
+UUID=$NEW_ESP_UUID   /boot/efi  vfat  ro,noatime   0 2
 EOF
 mkdir -p /mnt/root/boot/grub
 cat > /mnt/root/boot/grub/grub.cfg <<EOF

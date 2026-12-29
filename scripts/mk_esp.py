@@ -71,7 +71,7 @@ def detect_root_partition():
             if mbr[446+4] == 0xEE or mbr[462+4] == 0xEE:
                 has_protective = True
 
-        if has_gpt_sig and has_protective:
+        if has_gpt_sig:
             # GPT disk — read partition entries from the primary header
             f.seek(512)
             gpt_hdr = f.read(92)
@@ -141,17 +141,25 @@ assert initramfs[:2] == b"\x1f\x8b", "initramfs not gzip"
 
 # Build GRUB.CFG — kernel on ESP (FAT) with root=UUID= (GRUB ext2 driver loads 64-bit kernel into high memory)
 if root_uuid:
-    grub_cfg = (f"set timeout=3\nset default=0\n"
-                f"menuentry \"Portable Home OS (UEFI)\" {{\n"
-                f"  linux /BOOT/VMLINUZ root=UUID={root_uuid} rootfstype=ext4 modules=loop,squashfs,sd-mod,usb-storage,ahci console=ttyS0,115200\n"
-                f"  initrd /BOOT/INITR~1\n"
-                f"}}\n").encode()
+    grub_cfg = (f"set timeout=5\nset default=0\nset gfxmode=auto\nset gfxpayload=text\n"
+                    f"menuentry \"Portable Home OS (UEFI - safe graphics)\" {{\n"
+                    f"  linux /BOOT/VMLINUZ root=UUID={root_uuid} rootfstype=ext4 modules=loop,squashfs,sd-mod,usb-storage,ahci,fat,vfat,i915,nouveau,virtio_pci,virtio_net,af_packet,nls_cp437,nls_utf8,simpledrm,drm_sysfb_helper,drm,drm_kms_helper,vmwgfx i915.modeset=1 earlycon=efifb loglevel=7 ignore_loglevel panic=10 console=tty0 console=ttyS0,115200\n"
+                    f"  initrd /BOOT/INITR~1\n"
+                    f"}}\n"
+                    f"menuentry \"Portable Home OS (UEFI - native graphics)\" {{\n"
+                    f"  linux /BOOT/VMLINUZ root=UUID={root_uuid} rootfstype=ext4 modules=loop,squashfs,sd-mod,usb-storage,ahci,fat,vfat,i915,nouveau,virtio_pci,virtio_net,af_packet,nls_cp437,nls_utf8,simpledrm,drm_sysfb_helper,drm,drm_kms_helper,vmwgfx i915.modeset=1 console=tty0 console=ttyS0,115200\n"
+                    f"  initrd /BOOT/INITR~1\n"
+                    f"}}\n").encode()
 else:
-    grub_cfg = (b"set timeout=3\nset default=0\n"
-                b'menuentry "Portable Home OS (UEFI)" {\n'
-                b"  linux /BOOT/VMLINUZ modules=loop,squashfs,sd-mod,usb-storage,ahci console=ttyS0,115200 root=/dev/sda2\n"
-                b"  initrd /BOOT/INITR~1\n"
-                b"}\n")
+    grub_cfg = (b"set timeout=5\nset default=0\nset gfxmode=auto\nset gfxpayload=keep\n"
+                    b'menuentry "Portable Home OS (UEFI - safe graphics)" {\n'
+                    b"  linux /BOOT/VMLINUZ modules=loop,squashfs,sd-mod,usb-storage,ahci,fat,vfat,virtio_pci,virtio_net,af_packet,nls_cp437,nls_utf8,simpledrm,drm_sysfb_helper,drm,drm_kms_helper,vmwgfx nomodeset console=tty0 console=ttyS0,115200 root=/dev/sda3\n"
+                    b"  initrd /BOOT/INITR~1\n"
+                    b"}\n"
+                    b'menuentry "Portable Home OS (UEFI - native graphics)" {\n'
+                    b"  linux /BOOT/VMLINUZ modules=loop,squashfs,sd-mod,usb-storage,ahci,fat,vfat,virtio_pci,virtio_net,af_packet,nls_cp437,nls_utf8,simpledrm,drm_sysfb_helper,drm,drm_kms_helper,vmwgfx console=tty0 console=ttyS0,115200 root=/dev/sda3\n"
+                    b"  initrd /BOOT/INITR~1\n"
+                    b"}\n")
 # ---------- writer (8.3-safe, single-pass chains) ----------
 def sectors_needed(n): return (n + spc*SECTOR - 1)//(spc*SECTOR)
 next_cl = [2]
@@ -164,9 +172,9 @@ def d11(name):
     """Build a FAT32 8.3 name field. Handles '.' and '..' specially since
     they lack a base name that partition('.') would correctly identify."""
     if name == ".":
-        return b"\x2E" + b"\x20" * 9  # .<9 spaces> — exactly 11 bytes
+        return b"\x2E" + b"\x20" * 10  # .<9 spaces> — exactly 11 bytes
     if name == "..":
-        return b"\x2E\x2E" + b"\x20" * 6 + b"\x2E\x2E\x2E"  # ..<6 spaces>...
+        return b"\x2E\x2E" + b"\x20" * 9  # two dots plus nine spaces
     name = name.upper(); b, _, e = name.partition(".")
     assert len(b) <= 8 and len(e) <= 3, f"not 8.3-safe: {name}"
     return b.ljust(8)[:8].encode() + e.ljust(3)[:3].encode()
@@ -186,13 +194,19 @@ def vollabel(label):
     return bytes(e)
 
 dirs = ["EFI", "EFI/BOOT", "EFI/BOOT/GRUB", "BOOT", "BOOT/GRUB"]
+config_files = []
+for source_name, fat_name in (("homeos.conf", "HOMEOS.CNF"), ("tailscale.key", "TAILSCA.KEY"), ("rdp.creds", "RDP.CRE"), ("truenas_key", "TRUENAS.KEY")):
+    config_path = os.path.join(ROOT, "config", source_name)
+    if not os.path.isfile(config_path):
+        raise FileNotFoundError(f"missing required config file: {config_path}")
+    config_files.append((fat_name, open(config_path, "rb").read()))
 files = [
     ("EFI/BOOT/BOOTX64.EFI", efi_bin),
     ("EFI/BOOT/GRUB/GRUB.CFG", grub_cfg),
     ("BOOT/GRUB/GRUB.CFG", grub_cfg),
     ("BOOT/VMLINUZ", vmlinuz),
     ("BOOT/INITR~1", initramfs),
-]
+] + config_files
 root_cl = take()
 entries = {None: [(VOL.ljust(11)[:11]) + bytes([0x08]) + b"\x00" * 20]}
 dircl = {None: root_cl}
@@ -205,7 +219,7 @@ for d in dirs:
     if parent is not None:
         entries[d].append(dirent("..", DIR, dircl[parent]))
     else:
-        entries[d].append(dirent("..", DIR, dircl[None]))
+        entries[d].append(dirent("..", DIR, 0))
     entries[parent].append(dirent(os.path.basename(d), DIR, c))
 file_chain = {}; file_content = {}
 for path, content in files:
@@ -271,7 +285,7 @@ GPT_PROTECT_SIGNATURE = b"\x45\x46\x49\x20\x50\x41"  # "EFI PART"
 GPT_P1_TYPE_GUID = bytes.fromhex("28732ac11ff8d211ba4b00a0c93ec93b")  # EFI System (LE): C12A7328-F81F-11D2-BA4B-00A0C93EC93B
 GPT_P2_TYPE_GUID = bytes.fromhex("6d57f6daa4ab43c484e50933c84b4f4f")  # Microsoft Basic Data (LE)
 GPT_P3_TYPE_GUID = bytes.fromhex("af3dc60f838472478e793d69d8477de4")  # Linux filesystem (LE)
-DISK_GUID = bytes.fromhex("f7ff3100000000000008000000000000")  # from the known-good layout
+DISK_GUID = uuid.UUID("00083100-0000-4000-8000-000000000001").bytes_le  # stable valid GPT disk GUID
 
 def _build_gpt_header(disk, table_lba, num_entries, entry_size):
     """Build a valid GPT primary header sector (92 bytes) and return it."""
@@ -320,8 +334,8 @@ def _validate_gpt_header(hdr):
         return False, "bad signature"
     if struct.unpack("<I", hdr[8:12])[0] != 0x00010000:
         return False, "bad revision"
-    fu = struct.unpack('<Q', hdr[56:64])[0]  # FirstUsableLBA at offset 0x28
-    lu = struct.unpack('<Q', hdr[64:72])[0]  # LastUsableLBA at offset 0x30
+    fu = struct.unpack('<Q', hdr[40:48])[0]  # FirstUsableLBA at offset 0x28
+    lu = struct.unpack('<Q', hdr[48:56])[0]  # LastUsableLBA at offset 0x30
     if fu < 1024 or lu <= fu or lu > 2**63 - 1:
         return False, f"corrupted usable LBAs: First={fu} Last={lu}"
     return True, "OK"
@@ -360,7 +374,7 @@ def write_valid_gpt_header(disk, table_lba, num_entries, entry_size):
             if entry[0:16] == b"\x00" * 16:
                 break
             # Write TypeGUID, start/end LBA from existing entry
-            pe_data[off:0+16] = entry[0:16]
+            pe_data[off:off+16] = entry[0:16]
             pe_data[off+32:off+40] = entry[32:40]
             pe_data[off+40:off+48] = entry[40:48]
             # attrs cleared to 0 — this is a fresh GPT build, not a preserve.
@@ -380,13 +394,12 @@ def write_valid_gpt_header(disk, table_lba, num_entries, entry_size):
                 #   byte 10:   uint8 (clock_seq_low)
                 #   bytes 11-16: BE uint48 (node)
                 # This matches the GPT spec (UEFI spec Table 10) exactly.
-                pe_data[off+16:off+32] = uuid.uuid4().bytes
+                pe_data[off+16:off+32] = uuid.uuid4().bytes_le
                 assert pe_data[off+16:off+32] != pe_data[off:off+16], "MyGUID must not equal TypeGUID"
-            # Add Legacy BIOS Bootable attribute (BIT 60 = 0x1 << 60) for ESP partition
-            pe_data[off+54:off+56] = struct.pack('<Q', struct.unpack('<Q', pe_data[off+48:off+56])[0] | (1 << 60))[0:8]
-            # More reliable: read, modify, write back as 8-byte little-endian
-            cur_attrs = struct.unpack('<Q', pe_data[off+48:off+56])[0]
-            pe_data[off+48:off+56] = struct.pack('<Q', cur_attrs | (1 << 60))
+            # ESP attributes are intentionally zero; firmware should use the
+            # EFI System type GUID rather than the legacy BIOS attribute.
+            if i == 0:
+                pe_data[off + 48:off + 56] = b"\x00" * 8
     
     with open(disk, "r+b") as g:
         # Write primary PE array at LBA 2
@@ -541,7 +554,7 @@ def patch_mbr(disk):
                         break
                     if entry[16:32] != entry[0:16] and entry[16:32] != b'\x00' * 16:
                         continue
-                    pe_data[entry_off + 16:entry_off + 32] = uuid.uuid4().bytes
+                    pe_data[entry_off + 16:entry_off + 32] = uuid.uuid4().bytes_le
                     assert pe_data[entry_off + 16:entry_off + 32] != entry[0:16], "MyGUID must not equal TypeGUID"
                     assert len(pe_data[entry_off + 16:entry_off + 32]) == 16
                 
@@ -684,12 +697,24 @@ def patch_mbr(disk):
                     continue
                 # MyGUID == TypeGUID: generate unique 16-byte MyGUID.
                 # BUG 1 FIX: same short-pack issue as in write_valid_gpt_header.
-                pe_data[entry_off + 16:entry_off + 32] = uuid.uuid4().bytes
+                pe_data[entry_off + 16:entry_off + 32] = uuid.uuid4().bytes_le
                 assert pe_data[entry_off + 16:entry_off + 32] != pe_data[entry_off:entry_off + 16], "MyGUID must not equal TypeGUID"
-                # Add Legacy BIOS Bootable for ESP (entry 0)
+                # ESP attributes remain zero; do not add legacy BIOS flags.
                 if i == 0:
-                    cur_attrs = struct.unpack('<Q', pe_data[entry_off+48:entry_off+56])[0]
-                    pe_data[entry_off+48:entry_off+56] = struct.pack('<Q', cur_attrs | (1 << 60))
+                    pe_data[entry_off + 48:entry_off + 56] = b"\x00" * 8
+
+            # Normalize attributes for non-ESP partitions.
+            for i in (0, 1, 2):
+                off = i * 128
+                if pe_data[off:off + 16] != b"\x00" * 16:
+                    pe_data[off + 48:off + 56] = b"\x00" * 8
+
+            # Use valid UTF-16LE GPT partition names instead of copying any
+            # damaged legacy name bytes from the source image.
+            for i, name in enumerate(("EFI System", "HomeOS Swap", "HomeOS Root")):
+                off = i * 128
+                if pe_data[off:off + 16] != b"\x00" * 16:
+                    pe_data[off + 56:off + 128] = name.encode("utf-16le").ljust(72, b"\x00")
             
             # Write modified PE entries back
             g.seek(hdr_off * 512)
@@ -718,6 +743,8 @@ def patch_mbr(disk):
             # Recompute primary GPT header CRC (zero out CRC field at offset 0x10 first)
             g.seek(512)
             gpt_hdr = bytearray(g.read(92))
+            # Normalize the disk GUID to a valid RFC 4122 GPT GUID.
+            gpt_hdr[56:72] = DISK_GUID
             gpt_crc = _build_gpt_header_crc(gpt_hdr)
             struct.pack_into("<I", gpt_hdr, 16, gpt_crc)
             g.seek(512)
@@ -760,8 +787,8 @@ def patch_mbr(disk):
                 lu = struct.unpack('<Q', hdr_recheck[48:56])[0]
                 struct.pack_into('<Q', backup_gpt_hdr, 40, fu)
                 struct.pack_into('<Q', backup_gpt_hdr, 48, lu)
-                backup_gpt_hdr[56:72] = hdr_recheck[56:72]
-                struct.pack_into('<Q', backup_gpt_hdr, 72, hdr_off)
+                backup_gpt_hdr[56:72] = DISK_GUID
+                struct.pack_into('<Q', backup_gpt_hdr, 72, backup_pe_lba)
                 struct.pack_into('<I', backup_gpt_hdr, 80, hdr_ents)
                 struct.pack_into('<I', backup_gpt_hdr, 84, hdr_entsz)
             struct.pack_into('<I', backup_gpt_hdr, 88, pe_crc)  # Update PE CRC
@@ -782,23 +809,27 @@ def patch_mbr(disk):
             with open(disk, "r+b") as g2:
                 g2.seek(0)
                 mbr = bytearray(g2.read(512))
-                # Write directly to mbr[] (slices are copies, not views!)
-                mbr[446] = 0x00  # boot indicator (not bootable from MBR)
-                mbr[447:450] = b"\xff\xff\xff"  # CHS start — irrelevant for protective
-                mbr[450] = 0xEE  # Protective MBR type
-                mbr[451:454] = b"\xff\xff\xff"  # CHS end
-                mbr[454:458] = struct.pack("<I", 1)  # LBA start — GPT header is at LBA 1
-                # LBA size — must cover entire disk minus GPT backup (disk_sectors - 1)
-                disk_sectors = os.path.getsize(disk) // SECTOR
-                mbr[458:462] = struct.pack("<I", min(disk_sectors - 1, 0xFFFFFFFF))
+                # Write a hybrid MBR mirroring all three GPT partitions:
+                # ESP=0xEF, swap=0x82, Linux root=0x83. OVMF discovers the
+                # ESP through 0xEF while Linux still enumerates p2/p3.
+                mbr[446:510] = b"\x00" * 64
+                for i, mbr_type in enumerate((0xEF, 0x82, 0x83)):
+                    off = i * 128
+                    start = struct.unpack_from("<Q", pe_data, off + 32)[0]
+                    end = struct.unpack_from("<Q", pe_data, off + 40)[0]
+                    size = end - start + 1
+                    pte = 446 + i * 16
+                    mbr[pte + 4] = mbr_type
+                    mbr[pte + 8:pte + 12] = struct.pack("<I", start)
+                    mbr[pte + 12:pte + 16] = struct.pack("<I", size)
                 g2.seek(0); g2.write(bytes(mbr)); g2.flush(); os.fsync(g2.fileno())
 
-                # Verify protective MBR was written correctly
+                # Verify hybrid entries.
                 g2.seek(0)
                 mbr2 = bytearray(g2.read(512))
-                assert mbr2[450] == 0xEE, f"Protective MBR type is 0x{mbr2[450]:02x}"
-                assert struct.unpack("<I", mbr2[454:458])[0] == 1, \
-                    f"Protective LBA is {struct.unpack('<I', mbr2[454:458])[0]}, not 1"
+                for i, mbr_type in enumerate((0xEF, 0x82, 0x83)):
+                    pte = 446 + i * 16
+                    assert mbr2[pte + 4] == mbr_type
 
             # Verify GPT partition entry
             with open(disk, "rb") as g2:

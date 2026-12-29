@@ -45,8 +45,8 @@ cp -a /work/root/. /mnt/root/
 # fstab: ESP at /boot/efi, root by new UUID
 cat > /mnt/root/etc/fstab <<EOF
 UUID=$NEW_ROOT_UUID  /      ext4  defaults        0 1
-UUID=$NEW_ESP_UUID   /boot/efi  vfat  noatime      0 2
-/dev/sda1  /boot/efi  vfat  noatime  0 2
+UUID=$NEW_ESP_UUID   /boot/efi  vfat  ro,noatime      0 2
+/dev/sda1  /boot/efi  vfat  ro,noatime  0 2
 /dev/sda2  /          ext4  defaults  0 1
 EOF
 # grub.cfg on the (BIOS) partition — keep /boot/grub/grub.cfg loading by UUID

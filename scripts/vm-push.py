@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Push a local file to the VM guest via the serial console (base64, safe chunks)."""
-import importlib.util, sys, base64, time
-spec=importlib.util.spec_from_file_location("sr","C:/Users/Ganesh/AppData/Local/Temp/sr.py")
+import importlib.util, sys, base64, time, os
+SR_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "serial-run.py")
+spec=importlib.util.spec_from_file_location("sr", SR_PATH)
 sr=importlib.util.module_from_spec(spec); spec.loader.exec_module(sr)
 
 def send(cmd, wait=8, settle=3):

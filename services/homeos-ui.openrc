@@ -1,0 +1,10 @@
+#!/sbin/openrc-run
+name="homeos-ui"
+description="Portable Home OS graphical status dashboard"
+command="/usr/bin/homeos-ui"
+command_background="yes"
+pidfile="/run/homeos-ui.pid"
+depend() {
+  need homeos-init seatd udev dbus
+  after networking homeos-mount seatd udev dbus
+}

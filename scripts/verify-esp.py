@@ -1,102 +1,178 @@
 #!/usr/bin/env python3
-"""verify-esp.py — walk the FAT32 in output/alpine-ram.img p1 like an OS would
-and print the file tree + key facts. PASS only if /EFI/BOOT/BOOTX64.EFI exists
-with a real MZ/PE header. Run BEFORE any QEMU matrix attempt.
-"""
-import os, struct, sys
+"""Verify the ESP in a GPT or legacy-MBR disk image.
 
+The verifier reads the partition table first, then walks the FAT32 filesystem
+from the actual ESP start LBA. It does not modify the image.
+"""
+import os
+import struct
+import sys
+
+SECTOR = 512
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 IMG = sys.argv[1] if len(sys.argv) > 1 else os.path.join(ROOT, "output", "alpine-ram.img")
-P1 = 2048 * 512
-f = open(IMG, "rb")
 
-def rd(off, n):
-    f.seek(off); return f.read(n)
 
-# MBR check
-mbr = rd(0, 512)
-p1 = mbr[446:462]; p2 = mbr[462:478]
-st, sz = struct.unpack("<II", p1[8:16])
-assert st == 2048, f"p1 start {st}"
-print(f"p1: type=0x{p1[4]:02x} start={st} size={sz}")
-st2, sz2 = struct.unpack("<II", p2[8:16])
-print(f"p2: type=0x{p2[4]:02x} start={st2} size={sz2}")
+def read_at(f, offset, size):
+    f.seek(offset)
+    data = f.read(size)
+    if len(data) != size:
+        raise RuntimeError(f"short read at {offset}: expected {size}, got {len(data)}")
+    return data
 
-# BPB
-bpb = rd(P1, 512)
-assert bpb[510:512] == b"\x55\xAA", "no boot signature"
-spc = bpb[13]; reserved = int.from_bytes(bpb[14:16], "little"); fats = bpb[16]
-spfat = int.from_bytes(bpb[36:40], "little")
-root_cl = int.from_bytes(bpb[44:48], "little")
-fsinfo = int.from_bytes(bpb[48:50], "little")
-vol = bpb[71:82].decode(errors="replace").strip()
-print(f"FAT32: spc={spc} reserved={reserved} fats={fats} spfat={spfat} "
-      f"root_cl={root_cl} label='{vol}'")
-assert bpb[82:90] == b"FAT32   ", "not FAT32 (no 'FAT32   ' signature)"
-data = P1 + (reserved + fats * spfat) * 512
 
-# FSInfo
-fis = rd(P1 + fsinfo * 512, 512)
-assert struct.unpack("<I", fis[0:4])[0] == 0x41615252, "bad FSInfo lead sig"
+def find_esp(f):
+    mbr = read_at(f, 0, SECTOR)
+    if mbr[510:512] != b"\x55\xAA":
+        raise RuntimeError("invalid MBR signature")
 
-# FAT1/FAT2 identical?
-f1 = rd(P1 + reserved * 512, spfat * 512)
-f2 = rd(P1 + (reserved + spfat) * 512, spfat * 512)
-print(f"FAT1==FAT2: {f1 == f2}")
+    # GPT: primary partition entries begin at the LBA recorded in the header.
+    if read_at(f, SECTOR, 8) == b"EFI PART":
+        hdr = read_at(f, SECTOR, SECTOR)
+        table_lba = struct.unpack_from("<Q", hdr, 72)[0]
+        count = struct.unpack_from("<I", hdr, 80)[0]
+        entry_size = struct.unpack_from("<I", hdr, 84)[0]
+        esp_guid = bytes.fromhex("28732ac11ff8d211ba4b00a0c93ec93b")
+        for i in range(count):
+            entry = read_at(f, (table_lba * SECTOR) + i * entry_size, entry_size)
+            if entry[:16] == b"\x00" * 16:
+                continue
+            if entry[:16] == esp_guid:
+                start = struct.unpack_from("<Q", entry, 32)[0]
+                end = struct.unpack_from("<Q", entry, 40)[0]
+                return start, end - start + 1, "GPT"
+        raise RuntimeError("GPT contains no EFI System partition")
 
-def fat_next(cl):
-    v = int.from_bytes(f1[(cl * 4) // 512 * 0 + cl * 4: cl * 4 + 4], "little") if False else int.from_bytes(f1[cl * 4: cl * 4 + 4], "little")
-    return v & 0x0FFFFFFF
+    # Legacy MBR fallback.
+    for i in range(4):
+        entry = mbr[446 + i * 16:462 + i * 16]
+        if entry[4] in (0xEF, 0x0C, 0x0B):
+            start, size = struct.unpack_from("<II", entry, 8)
+            return start, size, "MBR"
+    raise RuntimeError("no ESP-like partition found")
 
-def cluster_off(cl):
-    return data + (cl - 2) * spc * 512
 
-def read_chain(start):
-    out = b""; cl = start; guard = 0
-    while cl < 0x0FFFFFF8 and guard < 100000:
-        out += rd(cluster_off(cl), spc * 512)
-        cl = fat_next(cl); guard += 1
-    return out
+def main():
+    with open(IMG, "rb") as f:
+        p1_start, p1_sectors, table_kind = find_esp(f)
+        p1_offset = p1_start * SECTOR
+        bpb = read_at(f, p1_offset, SECTOR)
+        if bpb[510:512] != b"\x55\xAA":
+            raise RuntimeError("ESP boot-sector signature is invalid")
+        if bpb[82:90] != b"FAT32   ":
+            raise RuntimeError(f"ESP is not FAT32: fs type={bpb[82:90]!r}")
 
-def walk_dir(cl, path):
-    blob = read_chain(cl)
-    rows = []
-    for off in range(0, len(blob) - 31, 32):
-        e = blob[off:off + 32]
-        if e[0] == 0x00:
-            break
-        if e[0] in (0x05, 0xE5) or e[11] == 0x0F:
-            continue
-        name = e[0:8].decode(errors="replace").strip()
-        ext = e[8:11].decode(errors="replace").strip()
-        full = name + ("." + ext if ext else "")
-        if full in (".", ".."):
-            continue
-        attr = e[11]
-        hi = int.from_bytes(e[20:22], "little"); lo = int.from_bytes(e[26:28], "little")
-        c = hi * 65536 + lo
-        size = int.from_bytes(e[28:32], "little")
-        rows.append((path + "/" + full, attr, c, size))
-    return rows
+        bytes_per_sector = struct.unpack_from("<H", bpb, 11)[0]
+        sectors_per_cluster = bpb[13]
+        reserved = struct.unpack_from("<H", bpb, 14)[0]
+        fats = bpb[16]
+        sectors_per_fat = struct.unpack_from("<I", bpb, 36)[0]
+        root_cluster = struct.unpack_from("<I", bpb, 44)[0]
+        fsinfo_sector = struct.unpack_from("<H", bpb, 48)[0]
+        total_sectors = struct.unpack_from("<I", bpb, 32)[0]
 
-tree = walk_dir(root_cl, "")
-print("TREE:")
-ok = False
-for name, attr, c, size in tree:
-    print(f"  {name}  attr={attr:#04x} cluster={c} size={size}")
-    if attr & 0x10:
-        for sub in walk_dir(c, name):
-            print(f"    {sub[0]}  attr={sub[1]:#04x} cluster={sub[2]} size={sub[3]}")
-            if sub[1] & 0x10:
-                for ss in walk_dir(sub[2], sub[0]):
-                    print(f"      {ss[0]}  attr={ss[1]:#04x} cluster={ss[2]} size={ss[3]}")
-                    if ss[0].endswith("BOOTX64.EFI"):
-                        head = rd(cluster_off(ss[2]), 4)
-                        mz = head[:2] == b"MZ"
-                        pe = struct.unpack("<I", head[60:64])[0] if len(head) >= 64 else 0
-                        print(f"        BOOTX64.EFI header: MZ={mz}")
-                        ok = mz
-print("RESULT:", "PASS — ESP is real and has BOOTX64.EFI" if ok
-      else "FAIL — BOOTX64.EFI missing/invalid")
-f.close()
-sys.exit(0 if ok else 1)
+        if bytes_per_sector != SECTOR:
+            raise RuntimeError(f"unsupported sector size {bytes_per_sector}")
+        if sectors_per_cluster == 0 or root_cluster < 2:
+            raise RuntimeError(f"invalid FAT32 geometry/root cluster: spc={sectors_per_cluster}, root={root_cluster}")
+        if total_sectors > p1_sectors:
+            raise RuntimeError(f"FAT32 declares {total_sectors} sectors, partition has {p1_sectors}")
+
+        data_sector = reserved + fats * sectors_per_fat
+        fat_offset = p1_offset + reserved * SECTOR
+        data_offset = p1_offset + data_sector * SECTOR
+        fat_bytes = sectors_per_fat * SECTOR
+        fat1 = read_at(f, fat_offset, fat_bytes)
+        fat2 = read_at(f, fat_offset + fat_bytes, fat_bytes)
+        if fat1 != fat2:
+            raise RuntimeError("FAT1 and FAT2 differ")
+
+        fsinfo = read_at(f, p1_offset + fsinfo_sector * SECTOR, SECTOR)
+        if fsinfo[:4] != struct.pack("<I", 0x41615252):
+            raise RuntimeError("invalid FSInfo lead signature")
+
+        def fat_next(cluster):
+            off = cluster * 4
+            if off + 4 > len(fat1):
+                raise RuntimeError(f"FAT cluster {cluster} is out of range")
+            return struct.unpack_from("<I", fat1, off)[0] & 0x0FFFFFFF
+
+        def cluster_offset(cluster):
+            if cluster < 2:
+                raise RuntimeError(f"invalid cluster {cluster}")
+            return data_offset + (cluster - 2) * sectors_per_cluster * SECTOR
+
+        def read_chain(start, size=None):
+            chunks = []
+            cluster = start
+            seen = set()
+            while cluster < 0x0FFFFFF8:
+                if cluster in seen:
+                    raise RuntimeError(f"FAT cycle at cluster {cluster}")
+                seen.add(cluster)
+                chunks.append(read_at(f, cluster_offset(cluster), sectors_per_cluster * SECTOR))
+                cluster = fat_next(cluster)
+                if len(seen) > 100000:
+                    raise RuntimeError("FAT chain exceeds safety limit")
+            blob = b"".join(chunks)
+            return blob if size is None else blob[:size]
+
+        def parse_dir(start, path):
+            blob = read_chain(start)
+            result = []
+            for off in range(0, len(blob) - 31, 32):
+                entry = blob[off:off + 32]
+                if entry[0] == 0x00:
+                    break
+                if entry[0] in (0x05, 0xE5) or entry[11] == 0x0F:
+                    continue
+                # mkfs-style FAT entries for . and .. are sometimes padded
+                # non-canonically; identify them from the raw first bytes.
+                if entry[0] == 0x2E and entry[1] in (0x20, 0x2E):
+                    continue
+                name = entry[:8].decode("ascii", "replace").rstrip(" \x00")
+                ext = entry[8:11].decode("ascii", "replace").rstrip(" ")
+                full = name + (("." + ext) if ext else "")
+                if full in (".", ".."):
+                    continue
+                attr = entry[11]
+                high = struct.unpack_from("<H", entry, 20)[0]
+                low = struct.unpack_from("<H", entry, 26)[0]
+                cluster = (high << 16) | low
+                size = struct.unpack_from("<I", entry, 28)[0]
+                result.append((path + "/" + full, attr, cluster, size))
+            return result
+
+        tree = []
+        pending = [("", root_cluster)]
+        while pending:
+            path, cluster = pending.pop(0)
+            for item in parse_dir(cluster, path):
+                tree.append(item)
+                name, attr, child, _ = item
+                if attr & 0x10:
+                    pending.append((name, child))
+
+        efi = next((item for item in tree if item[0].upper() == "/EFI/BOOT/BOOTX64.EFI"), None)
+        if efi is None:
+            raise RuntimeError("/EFI/BOOT/BOOTX64.EFI is missing")
+        efi_data = read_chain(efi[2], efi[3])
+        if efi_data[:2] != b"MZ":
+            raise RuntimeError("BOOTX64.EFI does not have an MZ header")
+
+        print(f"p1: table={table_kind} start={p1_start} sectors={p1_sectors}")
+        print(f"FAT32: spc={sectors_per_cluster} reserved={reserved} fats={fats} spfat={sectors_per_fat} root_cl={root_cluster}")
+        print(f"FAT1==FAT2: {fat1 == fat2}")
+        print("TREE:")
+        for name, attr, cluster, size in tree:
+            print(f"  {name} attr={attr:#04x} cluster={cluster} size={size}")
+        print(f"BOOTX64.EFI: MZ=True size={efi[3]}")
+        print("RESULT: PASS — ESP is valid FAT32 and has /EFI/BOOT/BOOTX64.EFI")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (OSError, RuntimeError, struct.error) as exc:
+        print(f"RESULT: FAIL — {exc}")
+        sys.exit(1)

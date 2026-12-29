@@ -8,8 +8,52 @@ CONF=/etc/homeos/homeos.conf
 STATE=/run/homeos/state
 RDP_CREDS=/etc/homeos/rdp.creds   # file with USER= and PASS= lines (0600, on USB)
 UI_LOG=/dev/console
-
-say() { echo "[homeos] $*" > "$UI_LOG" 2>/dev/null; }
+LOGDIR=/var/log/homeos
+LOGFILE="$LOGDIR/homeos.log"
+mkdir -p "$LOGDIR"
+# Mount the USB config/diagnostic partition before any state or log recording.
+# homeos-mount is intentionally invoked here because older images may not have
+# an OpenRC entry for it; without this call USB diagnostics cannot persist.
+if [ -x /usr/bin/homeos-mount ] && [ ! -f /run/homeos-usb-log-dir ]; then
+  /usr/bin/homeos-mount >> "$LOGDIR/mount.log" 2>&1 || true
+fi
+if [ -f "$LOGFILE" ] && [ "$(wc -c < "$LOGFILE" 2>/dev/null || echo 0)" -gt 524288 ]; then
+  mv -f "$LOGFILE" "$LOGFILE.1" 2>/dev/null || true
+fi
+record_usb_logs() {
+  USBLOG=$(cat /run/homeos-usb-log-dir 2>/dev/null || true)
+  [ -n "$USBLOG" ] && [ -d "$USBLOG" ] || return 0
+  tmp="$USBLOG/.homeos-state.tmp"
+  {
+    date '+timestamp=%Y-%m-%dT%H:%M:%S%z'
+    echo "state=$(cat "$STATE" 2>/dev/null || echo BOOT)"
+    echo "network=$(cat /run/homeos/net 2>/dev/null || echo pending)"
+    echo "step=$(cat /run/homeos/step 2>/dev/null || true)"
+    echo "cmdline=$(cat /proc/cmdline 2>/dev/null || true)"
+    echo "kernel=$(uname -a 2>/dev/null || true)"
+    echo "usb_device=$(cat /run/homeos-usb-device 2>/dev/null || true)"
+    echo '--- mounts ---'
+    mount 2>/dev/null || true
+    echo '--- graphics ---'
+    ls -la /dev/dri /dev/fb0 2>&1 || true
+    echo '--- modules ---'
+    lsmod 2>/dev/null || true
+  } > "$tmp" 2>/dev/null && mv -f "$tmp" "$USBLOG/state.txt" 2>/dev/null || true
+  dmesg > "$USBLOG/dmesg.log" 2>/dev/null || true
+  cp -f "$LOGFILE" "$USBLOG/homeos.log" 2>/dev/null || true
+  cp -f /var/log/homeos/*.log "$USBLOG/" 2>/dev/null || true
+  sync
+}
+record_usb_logs
+(
+  while :; do sleep 3; record_usb_logs; done
+) &
+USB_LOGGER_PID=$!
+say() {
+  msg="[homeos] $*"
+  echo "$msg" > "$UI_LOG" 2>/dev/null || true
+  printf '%s %s\n' "$(date '+%Y-%m-%dT%H:%M:%S%z')" "$msg" >> "$LOGFILE" 2>/dev/null || true
+}
 set_state() { echo "$1" > "$STATE" 2>/dev/null; say "state: $1"; }
 
 [ -r "$CONF" ] && . "$CONF"
@@ -119,12 +163,18 @@ run_rdp() {
   set_state REMOTE_DESKTOP_START
   delay=$RECONNECT_DELAY
   while true; do
+    # The dashboard can pause the remote session without powering off the OS.
+    if [ -e /run/homeos/logout ]; then
+      set_state LOGGED_OUT
+      sleep 2
+      continue
+    fi
     if [ -r "$RDP_CREDS" ]; then . "$RDP_CREDS"; fi
     # FreeRDP 3: /g: pass via pass:file? Use /u /p from env; NLA on, TOFU cert.
     /usr/bin/xfreerdp3 /v:"$HOME_PC_ADDRESS:$HOME_PC_RDP_PORT" \
         /u:"$RDP_USER" /p:"$RDP_PASS" \
         /f /gfx:rfx /network:auto +auto-reconnect \
-        /sec-nla /cert:tofu /size:1920x1080 /bpp:32 2>>/run/homeos/rdp.err
+        /sec-nla /cert:tofu /size:1920x1080 /bpp:32 2>>/var/log/homeos/rdp.err
     rc=$?
     say "rdp client exited rc=$rc; reconnect in ${delay}s"
     sleep "$delay"

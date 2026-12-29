@@ -16,7 +16,7 @@ DISK = os.path.join(ROOT, "output", "alpine-ram.img")
 LOGF = os.path.join(ROOT, "output", "fs-q35-uefi.log")
 
 # refuse to boot a stale/corrupted p1 (see esp_guard.py; written by mk_esp.py)
-esp_guard.require(DISK, 2048, 409600)
+esp_guard.require(DISK, 2048, 327680)
 
 subprocess.run(["taskkill", "-F", "-IM", "qemu-system-x86_64.exe"], capture_output=True)
 time.sleep(1)
@@ -27,7 +27,7 @@ except FileNotFoundError: pass
 args = [Q, "-machine", "q35",
         "-drive", f"if=pflash,format=raw,readonly=on,file={CODE}",
         "-drive", f"if=pflash,format=raw,file={VARSF}",
-        "-drive", f"if=none,file={DISK},id=disk0",
+        "-drive", f"if=none,file={DISK},format=raw,id=disk0",
         "-device", "ide-hd,bus=ide.1,unit=0,drive=disk0,bootindex=0",
         "-m", "2048", "-smp", "2", "-accel", "tcg",
         "-serial", f"file:{LOGF}",
@@ -78,7 +78,7 @@ def cmd(line, settle=3.0):
 
 try:
     drain()
-    for c in ["fs0:", "ls", "cd efi", "ls", "cd boot", "ls", "cd ..", "ls", "map -r", "blkutil BLK0 2048"]:
+    for c in ["connect -r", "map -r", "fs0:", "ls", "cd efi", "ls", "cd boot", "ls", "cd ..", "ls", "map -r"]:
         cmd(c)
     time.sleep(20)
     print("=== final file tail ===")

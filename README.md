@@ -24,10 +24,10 @@ in the right stage order, and reconnects without you touching anything.
 | 5 | Tailscale auto-connect | ✅ DONE (verified with real authkey: VM self-authed, got tailnet IP <TEST_VM_TAILNET_IP>) |
 | 6 | RDP auto-launch | ✅ DONE (xfreerdp loop verified against fake RDP, rc=23 = server not real RDP, loop correct) |
 | 7 | Reconnect state machine | ✅ DONE (verified end-to-end: BOOT→…→CONNECTED, survives reboot, retries forever) |
-| 8 | Status UI | ⚠️ basic console banner done; graphical (weston) not started |
-| 9 | QEMU boot matrix | ✅ PARTIAL — see notes below |
-| 10 | Physical USB stick | pending (needs hardware) |
-| 11 | Optimization | **in-progress** — see Stage 52A report |
+| 8 | Status UI | ✅ DONE (Weston kiosk shell + Chromium dashboard visually verified in QEMU with virtio-GPU as primary display) |
+| 9 | QEMU boot matrix | ✅ PARTIAL — q35 BIOS/UEFI and pc BIOS verified; pc UEFI remains untested |
+| 10 | Physical USB stick | ⚠️ IMAGE WRITTEN, HARDWARE BOOT PENDING — USB ESP readable, but deployment config/secrets are not present |
+| 11 | Optimization | **in-progress** — reproducible deployment helpers added; hardware measurements pending |
 
 Verified end-to-end on QEMU (2026-09-18): cold boot → login → state machine
 self-starts → NETWORK_READY → VPN (skipped in test) → HOME_PC_CHECK →
@@ -165,19 +165,13 @@ bash scripts/verify-image.sh
 
 ## Known issues / next steps
 
-1. **Graphical UI (Phase 8)** — console banner works; weston/wallpaper +
-   status overlay pending. Decide weston vs direct framebuffer.
-3. **USB stick imaging (Phase 10)** — write image to real stick, verify the
-   mount-from-USB path on hardware (`homeos-mount`). Needs a physical stick.
-4. **WiFi** — NetworkManager + wifi packages installed; no profile loaded yet
-   (needs real SSID/PSK in `system-connections/`).
-5. **QEMU matrix (Phase 9)** — ✅ PARTIAL: q35+BIOS, pc+BIOS, and q35+UEFI all pass. pc+UEFI verified via ESP rebuild (ESP structurally correct); live boot test blocked (OVMF cold-boot + TCG timeout). See Phase 9 notes and Stage 52A report.
-6. **Power-button handling** — graceful shutdown on AC loss / power press.
-7. **Sleep/wake of home PC** — Wake-on-LAN over Tailscale before RDP probe
-   (home PC asleep = OFFLINE forever otherwise).
-8. **Rootfs empty** — Partition 2 (ext4 rootfs, 400 MB) is empty; mk_esp.py only
-   rebuilds ESP. Needs squashfs rootfs with Alpine base + Home OS. See Stage 52A
-   report `C:/Users/Ganesh/AppData/Local/hermes/cache/scratch/phase9-final/stage52a-report.md`.
+1. **Physical deployment configuration** — `scripts/deploy-usb.ps1` now refuses to write unless `homeos.conf`, `tailscale.key`, `rdp.creds`, and `truenas_key` exist in `config/`. The current repository intentionally lacks the RDP and TrueNAS secret files, so the physical USB cannot yet auto-connect or wake the home PC.
+2. **Physical boot** — the USB ESP is readable and contains `BOOTX64.EFI` and GRUB, but a real-PC boot test is still required.
+3. **WiFi** — NetworkManager + WiFi packages are installed; a real NetworkManager profile is not present in `config/system-connections/`.
+4. **QEMU matrix** — q35 BIOS/UEFI and pc BIOS pass; pc UEFI still needs a clean live test.
+5. **Power-button handling** — graceful shutdown on AC loss / power press is not implemented.
+6. **Sleep/wake of home PC** — Wake-on-LAN over the TrueNAS SSH trigger is implemented, but requires the missing `truenas_key` and a real hardware test.
+7. **Deployment verification** — use `scripts/verify-usb.ps1` after copying deployment configuration; raw physical-disk verification through Windows is not reliable with the current synchronous FileStream method.
 
 ## Repo map
 

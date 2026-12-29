@@ -26,7 +26,7 @@ except FileNotFoundError: pass
 args = [Q, "-machine", "q35",
         "-drive", f"if=pflash,format=raw,readonly=on,file={CODE}",
         "-drive", f"if=pflash,format=raw,file={VARSF}",
-        "-drive", f"if=none,file={DISK},id=disk0,media=disk",
+        "-drive", f"if=none,file={DISK},format=raw,id=disk0,media=disk",
         "-device", "ide-hd,bus=ide.1,unit=0,drive=disk0,bootindex=0",
         "-m", "2048", "-smp", "2", "-accel", "tcg",
         "-serial", f"file:{LOGF}",
