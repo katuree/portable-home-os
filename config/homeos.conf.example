@@ -1,8 +1,16 @@
-# Portable Home OS configuration — lives on the USB stick, read at boot.
-# All values overridable here; nothing else is written to the medium.
+# Portable Home OS configuration — EXAMPLE
+# Copy to config/homeos.conf and fill in real values.
+# homeos.conf is gitignored — never commit it.
+#
+# Placeholder key:
+#   <HOME_PC_TAILNET_IP> — Tailscale IP of your home PC
+#   <HOME_PC_MAC>        — MAC address of your home PC (for WoL)
+#   <HOME_PC_NAME>       — hostname of your home PC
+#   <TRUENAS_IP>         — LAN IP of your TrueNAS box (WoL SSH trigger)
+
 HOMEOS_CONFIG_VERSION=1
 
-# --- Home PC (<HOME_PC_NAME>) ---
+# --- Home PC ---
 # Resolution order at runtime: HOME_PC_ADDRESS -> HOME_PC_TAILNET_IP
 HOME_PC_ADDRESS=<HOME_PC_TAILNET_IP>
 HOME_PC_TAILNET_IP=<HOME_PC_TAILNET_IP>
