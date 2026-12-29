@@ -73,27 +73,54 @@ Current scripts attempt #2 but produce invalid GPT headers. This requires:
 | Validate every field | ✅ DONE | `tools/flasher/MainForm.cs` lines 280-320 | MAC format, required fields |
 | Show drive name and size | ✅ DONE | `tools/flasher/MainForm.cs` lines 160-170 | Display in dropdown |
 | Require typed confirmation | ✅ DONE | `tools/flasher/MainForm.cs` lines 325-345 | Type "FLASH" to confirm |
-| Verify image SHA-256 | ❌ NOT DONE | `tools/flasher/MainForm.cs` line 355 | TODO comment, not implemented |
-| Write image to USB | ❌ NOT DONE | `tools/flasher/MainForm.cs` line 360 | TODO comment, not implemented |
-| Read back and compare | ❌ NOT DONE | `tools/flasher/MainForm.cs` line 365 | TODO comment, not implemented |
-| Write settings to HOMEOS_CFG | ❌ NOT DONE | `tools/flasher/MainForm.cs` lines 375-385 | WriteConfigurationFiles() throws NotImplementedException |
-| Create NetworkManager profile | ❌ NOT DONE | `tools/flasher/MainForm.cs` line 380 | Not implemented |
-| Update settings only option | ✅ DONE | `tools/flasher/MainForm.cs` lines 153, 350 | Checkbox + button |
-| Save no secrets on PC | ✅ DONE | All inputs in memory only | No file writes of secrets |
+| Verify image SHA-256 | ✅ DONE | `tools/flasher/MainForm.cs` lines 346-348, 553-567 | CalculateSHA256() implemented |
+| Write image to USB | ✅ DONE | `tools/flasher/MainForm.cs` lines 398-456 | WriteImageToUSB() with safety checks |
+| Read back and compare | ✅ DONE | `tools/flasher/MainForm.cs` lines 458-520 | VerifyWrittenImage() with hash comparison |
+| Write settings to HOMEOS_CFG | ✅ DONE | `tools/flasher/MainForm.cs` lines 369-448 | WriteConfigurationFiles() writes all files |
+| Create NetworkManager profile | ✅ DONE | `tools/flasher/MainForm.cs` lines 493-528 | WriteWiFiProfile() generates NM keyfile |
+| Update settings only option | ✅ DONE | `tools/flasher/MainForm.cs` lines 252-255, 334 | BtnUpdateSettings_Click + UpdateOnly flag |
+| Save no secrets on PC | ✅ DONE | All inputs in memory only | No file writes of secrets to PC |
 
-**Task 3 Status:** 12/18 requirements DONE, 6 NOT DONE (all disk operations)
+**Task 3 Status:** 18/18 requirements DONE ✅
 
 ### Files Created
 - `tools/flasher/HomeOSFlasher.csproj` — Project file
 - `tools/flasher/Program.cs` — Entry point
-- `tools/flasher/MainForm.cs` — Main form (700+ lines)
+- `tools/flasher/MainForm.cs` — Main form (800+ lines)
 - `tools/flasher/MainForm.Designer.cs` — Form designer
 - `tools/flasher/app.manifest` — Administrator requirement
 - `tools/flasher/build-flashers.bat` — Build script
 - `tools/flasher/README.md` — Documentation
 
 ### Tests
-- **No tests for Task 3** — UI complete but disk operations not implemented
+- **No automated tests for Task 3** — UI and disk operations implemented but not tested
+- **Manual testing required** — Needs real USB drive and physical PC to verify
+
+### Implementation Details
+
+**SHA-256 Verification (Commit 79d70b5):**
+- CalculateSHA256() using System.Security.Cryptography
+- Shows hash prefix in progress report
+
+**Raw Disk Write (Commit 4636848):**
+- WriteImageToUSB(): Opens \\.\PHYSICALDRIVE{n}, writes in 4MB chunks
+- Safety checks: IsSafeUSBDrive() verifies USB and not boot disk
+- Progress reporting every 5%
+
+**Read-back Verification (Commit 4636848):**
+- VerifyWrittenImage(): Reads back and compares SHA-256
+- Throws exception on mismatch
+
+**Configuration Writing (Commit d74df31):**
+- WriteConfigurationFiles(): Finds HOMEOS_CFG or ESP, writes all files
+- UTF-8 without BOM, LF line endings
+- NetworkManager keyfile format for Wi-Fi
+- No secrets logged
+
+**Update Only Mode:**
+- Already implemented in initial UI work
+- BtnUpdateSettings_Click sets UpdateOnly=true
+- Skips image write, still writes config
 
 ---
 
