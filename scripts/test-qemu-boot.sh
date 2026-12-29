@@ -16,7 +16,7 @@ set -eu
 REPO_DIR="$(cd "$(dirname "$0")/.." && pwd -W)"
 cd "$REPO_DIR"
 
-QEMU="C:/Program Files/qemu/qemu-system-x86_64.exe"
+QEMU="/c/Program Files/qemu/qemu-system-x86_64.exe"
 IMAGE="output/alpine-ram.img"
 OVMF_VARS="boot/efivars/edk2-i386-vars.fd"
 OVMF_CODE="boot/ovmf_code.fd"
@@ -46,7 +46,7 @@ BIOS_LOG="output/task4-bios-serial.log"
 rm -f "$BIOS_LOG"
 
 # Boot with BIOS, capture serial for 3 minutes
-timeout 180 "$QEMU" \
+"$QEMU" \
   -machine q35 \
   -cpu qemu64 \
   -m 2G \
@@ -97,7 +97,7 @@ FRESH_VARS="output/task4-ovmf-vars.fd"
 cp -f "$OVMF_VARS" "$FRESH_VARS"
 
 # Boot with UEFI, capture serial for 3 minutes
-timeout 180 "$QEMU" \
+"$QEMU" \
   -machine q35 \
   -cpu qemu64 \
   -m 2G \
