@@ -147,25 +147,30 @@ namespace HomeOSFlasher
             
             try
             {
-                // Use WMI to find removable USB drives
+                // Use MSFT_Disk from Storage WMI provider to find USB disks
+                // MSFT_Disk has IsBoot, IsSystem, IsReadOnly, BusType properties
                 ManagementObjectSearcher searcher = new ManagementObjectSearcher(
-                    "SELECT * FROM Win32_DiskDrive WHERE InterfaceType='USB'");
+                    "root\\Microsoft\\Windows\\Storage",
+                    "SELECT * FROM MSFT_Disk WHERE BusType=7"); // BusType=7 is USB
                 
-                foreach (ManagementObject drive in searcher.Get())
+                foreach (ManagementObject disk in searcher.Get())
                 {
-                    string deviceId = drive["DeviceID"].ToString();
-                    string model = drive["Model"].ToString().Trim();
-                    long size = Convert.ToInt64(drive["Size"]);
+                    string deviceId = disk["DeviceID"]?.ToString();
+                    string friendlyName = disk["FriendlyName"]?.ToString()?.Trim() ?? "Unknown";
+                    long size = Convert.ToInt64(disk["Size"] ?? 0L);
                     string sizeGB = (size / (1024.0 * 1024.0 * 1024.0)).ToString("F2");
                     
-                    // Check if this is a boot/system disk
-                    bool isBootDisk = IsBootDisk(deviceId);
+                    // Check IsBoot and IsSystem flags on MSFT_Disk
+                    bool isBoot = disk["IsBoot"] != null && Convert.ToBoolean(disk["IsBoot"]);
+                    bool isSystem = disk["IsSystem"] != null && Convert.ToBoolean(disk["IsSystem"]);
                     
-                    if (!isBootDisk)
+                    if (isBoot || isSystem)
                     {
-                        string display = $"{model} ({sizeGB} GB) - {deviceId}";
-                        cboUSBDrive.Items.Add(display);
+                        continue; // Skip boot/system disks
                     }
+                    
+                    string display = $"{friendlyName} ({sizeGB} GB) - {deviceId}";
+                    cboUSBDrive.Items.Add(display);
                 }
                 
                 if (cboUSBDrive.Items.Count > 0)
@@ -186,58 +191,47 @@ namespace HomeOSFlasher
 
         private bool IsBootDisk(string deviceId)
         {
+            // Query MSFT_Disk for this device. Returns true (unsafe) if query fails.
             try
             {
-                // Use WMI to check if this disk has IsBoot or IsSystem attribute set
                 ManagementObjectSearcher searcher = new ManagementObjectSearcher(
-                    $"SELECT * FROM Win32_DiskDrive WHERE DeviceID='{deviceId}'");
+                    "root\\Microsoft\\Windows\\Storage",
+                    $"SELECT * FROM MSFT_Disk WHERE DeviceID='{deviceId}'");
                 
-                foreach (ManagementObject drive in searcher.Get())
+                bool found = false;
+                foreach (ManagementObject disk in searcher.Get())
                 {
-                    // Check if this disk is marked as boot or system disk
-                    // Win32_DiskDrive doesn't have IsBoot/IsSystem directly,
-                    // but we can check if any partition on this disk is marked as boot/system
+                    found = true;
                     
-                    ManagementObjectSearcher partitionSearcher = new ManagementObjectSearcher(
-                        $"ASSOCIATORS OF {{Win32_DiskDrive.DeviceID='{deviceId}'}} WHERE AssocClass = Win32_DiskDriveToDiskPartition");
-                    
-                    foreach (ManagementObject partition in partitionSearcher.Get())
+                    // Must be a USB bus type (BusType=7)
+                    ushort busType = Convert.ToUInt16(disk["BusType"]);
+                    if (busType != 7)
                     {
-                        // Check Win32_DiskPartition for boot indicator
-                        bool isBootPartition = Convert.ToBoolean(partition["BootPartition"]);
-                        
-                        if (isBootPartition)
-                        {
-                            return true; // This disk has a boot partition
-                        }
-                        
-                        // Also check if this partition contains the system page file or crash dump
-                        ManagementObjectSearcher logicalDiskSearcher = new ManagementObjectSearcher(
-                            $"ASSOCIATORS OF {{Win32_DiskPartition.DeviceID='{partition["DeviceID"]}'}} WHERE AssocClass = Win32_LogicalDiskToPartition");
-                        
-                        foreach (ManagementObject logicalDisk in logicalDiskSearcher.Get())
-                        {
-                            string systemName = logicalDisk["SystemName"]?.ToString();
-                            if (!string.IsNullOrEmpty(systemName))
-                            {
-                                // This disk has a logical drive with a drive letter
-                                // Check if it's the system drive (usually C:)
-                                if (systemName.Equals("C:", StringComparison.OrdinalIgnoreCase))
-                                {
-                                    return true;
-                                }
-                            }
-                        }
+                        return true; // Not USB — refuse
                     }
+                    
+                    // Check IsBoot and IsSystem flags
+                    bool isBoot = disk["IsBoot"] != null && Convert.ToBoolean(disk["IsBoot"]);
+                    bool isSystem = disk["IsSystem"] != null && Convert.ToBoolean(disk["IsSystem"]);
+                    
+                    if (isBoot || isSystem)
+                    {
+                        return true; // Boot or system disk — refuse
+                    }
+                }
+                
+                if (!found)
+                {
+                    return true; // Disk not found in MSFT_Disk — refuse (fail-safe)
                 }
                 
                 return false;
             }
             catch (Exception ex)
             {
-                // If we can't determine, assume it IS a boot disk (fail-safe)
-                Console.WriteLine($"Error checking if {deviceId} is boot disk: {ex.Message}");
-                return true; // Fail-safe: refuse to write if uncertain
+                // If we can't determine, assume unsafe
+                Console.WriteLine($"IsBootDisk query failed for {deviceId}: {ex.Message}");
+                return true;
             }
         }
 
@@ -753,26 +747,38 @@ namespace HomeOSFlasher
 
         private bool IsSafeUSBDrive(int driveNumber)
         {
-            // Double-check that this drive is still a USB drive and not a system disk
+            // Double-check using MSFT_Disk that this drive is USB and not boot/system
             try
             {
                 ManagementObjectSearcher searcher = new ManagementObjectSearcher(
-                    $"SELECT * FROM Win32_DiskDrive WHERE Index={driveNumber}");
+                    "root\\Microsoft\\Windows\\Storage",
+                    $"SELECT * FROM MSFT_Disk WHERE Number={driveNumber}");
                 
-                foreach (ManagementObject drive in searcher.Get())
+                bool found = false;
+                foreach (ManagementObject disk in searcher.Get())
                 {
-                    string interfaceType = drive["InterfaceType"]?.ToString();
-                    if (interfaceType != "USB")
+                    found = true;
+                    
+                    // Must be USB bus type (BusType=7)
+                    ushort busType = Convert.ToUInt16(disk["BusType"]);
+                    if (busType != 7)
                     {
-                        return false; // Not a USB drive
+                        return false; // Not USB — refuse
                     }
                     
-                    // Check if it's a boot disk
-                    string deviceId = drive["DeviceID"].ToString();
-                    if (IsBootDisk(deviceId))
+                    // Check IsBoot and IsSystem flags
+                    bool isBoot = disk["IsBoot"] != null && Convert.ToBoolean(disk["IsBoot"]);
+                    bool isSystem = disk["IsSystem"] != null && Convert.ToBoolean(disk["IsSystem"]);
+                    
+                    if (isBoot || isSystem)
                     {
-                        return false; // System/boot disk
+                        return false; // Boot/system disk — refuse
                     }
+                }
+                
+                if (!found)
+                {
+                    return false; // Disk not found — refuse (fail-safe)
                 }
                 
                 return true;
