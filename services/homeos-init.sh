@@ -45,7 +45,39 @@ if [ -f "$LOGFILE" ] && [ "$(wc -c < "$LOGFILE" 2>/dev/null || echo 0)" -gt 5242
 fi
 
 # config: /etc/homeos/homeos.conf (normally copied from USB by homeos-mount)
-[ -r "$CONF" ] && . "$CONF"
+# Parse safely — never execute config as shell code (prevents injection)
+if [ -r "$CONF" ]; then
+  # Safe KEY=value parser: handles spaces, quotes, $ in values
+  while IFS= read -r line || [ -n "$line" ]; do
+    case "$line" in
+      ''|\#*) continue ;;
+      *=*) ;;
+      *) continue ;;
+    esac
+    
+    key="${line%%=*}"
+    value="${line#*=}"
+    
+    # Validate key (must be valid shell identifier)
+    case "$key" in
+      [A-Za-z_]*[A-Za-z0-9_]*) ;;
+      *) continue ;;
+    esac
+    
+    # Trim whitespace
+    key=$(echo "$key" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+    value=$(echo "$value" | sed 's/^[[:space:]]*//')
+    
+    # Remove surrounding quotes
+    case "$value" in
+      \"*\") value="${value#\"}"; value="${value%\"}" ;;
+      \'*\') value="${value#\'}"; value="${value%\'}" ;;
+    esac
+    
+    # Export safely (printf %q escapes special chars)
+    export "$key=$(printf '%q' "$value")"
+  done < "$CONF"
+fi
 
 HOME_PC_ADDRESS=${HOME_PC_ADDRESS:-}
 HOME_PC_RDP_PORT=${HOME_PC_RDP_PORT:-3389}
