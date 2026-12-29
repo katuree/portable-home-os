@@ -355,7 +355,7 @@ namespace HomeOSFlasher
                 }
 
                 worker.ReportProgress(80, "Writing configuration files...");
-                WriteConfigurationFiles(options);
+                WriteConfigurationFiles(options, worker);
 
                 worker.ReportProgress(100, "Complete!");
                 e.Result = "Success";
@@ -366,19 +366,189 @@ namespace HomeOSFlasher
             }
         }
 
-        private void WriteConfigurationFiles(FlashOptions options)
+        private void WriteConfigurationFiles(FlashOptions options, BackgroundWorker worker)
         {
-            // TODO: Mount the USB drive and write configuration files
-            // This is a placeholder - actual implementation would need to:
-            // 1. Mount the FAT32 partition
-            // 2. Write homeos.conf with the settings
-            // 3. Write tailscale.key if provided
-            // 4. Write rdp.creds
-            // 5. Create NetworkManager profile if Wi-Fi provided
-            // 6. Copy TrueNAS key if provided
+            // Find the HOMEOS_CFG partition or fall back to ESP
+            string configPartition = FindConfigPartition();
             
-            // For now, we'll just simulate the operation
-            throw new NotImplementedException("Configuration file writing not yet implemented");
+            if (string.IsNullOrEmpty(configPartition))
+            {
+                throw new InvalidOperationException(
+                    "Could not find HOMEOS_CFG partition or ESP with config directory.\n" +
+                    "The image may not have been properly flashed.");
+            }
+            
+            worker.ReportProgress(82, $"Writing config to {configPartition}...");
+            
+            try
+            {
+                // Create config directory if it doesn't exist
+                string configDir = Path.Combine(configPartition, "config");
+                if (!Directory.Exists(configDir))
+                {
+                    Directory.CreateDirectory(configDir);
+                }
+                
+                // Write homeos.conf
+                WriteHomeOSConf(configDir, options);
+                
+                // Write tailscale.key if provided
+                if (!string.IsNullOrWhiteSpace(options.TailscaleKey))
+                {
+                    WriteTailscaleKey(configDir, options.TailscaleKey);
+                }
+                
+                // Write rdp.creds
+                WriteRDPCreds(configDir, options.RDPUser, options.RDPass);
+                
+                // Write NetworkManager profile if Wi-Fi provided
+                if (!string.IsNullOrWhiteSpace(options.WiFiName) && !string.IsNullOrWhiteSpace(options.WiFiPass))
+                {
+                    WriteWiFiProfile(configDir, options.WiFiName, options.WiFiPass);
+                }
+                
+                // Copy TrueNAS key if provided
+                if (!string.IsNullOrWhiteSpace(options.TrueNASKey))
+                {
+                    WriteTrueNASKey(configDir, options.TrueNASKey);
+                }
+                
+                worker.ReportProgress(88, "Configuration files written successfully");
+            }
+            catch (Exception ex)
+            {
+                throw new InvalidOperationException($"Failed to write configuration files: {ex.Message}");
+            }
+        }
+
+        private string FindConfigPartition()
+        {
+            // Try to find HOMEOS_CFG partition first
+            string homeosCfg = FindPartitionByLabel("HOMEOS_CFG");
+            if (!string.IsNullOrEmpty(homeosCfg) && Directory.Exists(homeosCfg))
+            {
+                return homeosCfg;
+            }
+            
+            // Fall back to ESP mounted at /boot/efi or similar
+            string[] espPaths = { "E:\\", "F:\\", "G:\\", "H:\\" };
+            foreach (string path in espPaths)
+            {
+                if (Directory.Exists(path))
+                {
+                    // Check if this looks like an ESP (has EFI directory)
+                    if (Directory.Exists(Path.Combine(path, "EFI")))
+                    {
+                        return path;
+                    }
+                }
+            }
+            
+            return null;
+        }
+
+        private string FindPartitionByLabel(string label)
+        {
+            // Use WMI to find partition by volume label
+            try
+            {
+                ManagementObjectSearcher searcher = new ManagementObjectSearcher(
+                    $"SELECT * FROM Win32_LogicalDisk WHERE VolumeName='{label}'");
+                
+                foreach (ManagementObject disk in searcher.Get())
+                {
+                    string deviceID = disk["DeviceID"].ToString();
+                    if (Directory.Exists(deviceID))
+                    {
+                        return deviceID;
+                    }
+                }
+            }
+            catch
+            {
+                // Ignore errors
+            }
+            
+            return null;
+        }
+
+        private void WriteHomeOSConf(string configDir, FlashOptions options)
+        {
+            string confPath = Path.Combine(configDir, "homeos.conf");
+            StringBuilder conf = new StringBuilder();
+            
+            conf.AppendLine($"HOME_PC_ADDRESS={options.HomePCAddress}");
+            conf.AppendLine($"HOME_PC_RDP_PORT={options.RDPort}");
+            conf.AppendLine($"HOME_PC_MAC={options.MAC}");
+            conf.AppendLine("MACHINE_NAME=portable-home-os");
+            
+            if (!string.IsNullOrWhiteSpace(options.TrueNASAddress))
+            {
+                conf.AppendLine($"WOL_TRUENAS_SSH={options.TrueNASAddress}");
+            }
+            
+            // Write as UTF-8 without BOM, with LF line endings
+            File.WriteAllText(confPath, conf.ToString().Replace("\r\n", "\n"), 
+                new UTF8Encoding(false));
+        }
+
+        private void WriteTailscaleKey(string configDir, string key)
+        {
+            string keyPath = Path.Combine(configDir, "tailscale.key");
+            File.WriteAllText(keyPath, key, new UTF8Encoding(false));
+        }
+
+        private void WriteRDPCreds(string configDir, string user, string pass)
+        {
+            string credsPath = Path.Combine(configDir, "rdp.creds");
+            StringBuilder creds = new StringBuilder();
+            creds.AppendLine($"RDP_USER={user}");
+            creds.AppendLine($"RDP_PASS={pass}");
+            
+            File.WriteAllText(credsPath, creds.ToString().Replace("\r\n", "\n"), 
+                new UTF8Encoding(false));
+        }
+
+        private void WriteWiFiProfile(string configDir, string ssid, string password)
+        {
+            // Create system-connections directory
+            string nmDir = Path.Combine(configDir, "system-connections");
+            if (!Directory.Exists(nmDir))
+            {
+                Directory.CreateDirectory(nmDir);
+            }
+            
+            // Generate NetworkManager keyfile format
+            string profilePath = Path.Combine(nmDir, "homeos-wifi.nmconnection");
+            StringBuilder profile = new StringBuilder();
+            
+            profile.AppendLine("[connection]");
+            profile.AppendLine($"id={ssid}");
+            profile.AppendLine("type=wifi");
+            profile.AppendLine("interface-name=wlan0");
+            profile.AppendLine();
+            profile.AppendLine("[wifi]");
+            profile.AppendLine($"ssid={ssid}");
+            profile.AppendLine("mode=infrastructure");
+            profile.AppendLine();
+            profile.AppendLine("[wifi-security]");
+            profile.AppendLine("key-mgmt=wpa-psk");
+            profile.AppendLine($"psk={password}");
+            profile.AppendLine();
+            profile.AppendLine("[ipv4]");
+            profile.AppendLine("method=auto");
+            profile.AppendLine();
+            profile.AppendLine("[ipv6]");
+            profile.AppendLine("method=auto");
+            
+            File.WriteAllText(profilePath, profile.ToString().Replace("\r\n", "\n"), 
+                new UTF8Encoding(false));
+        }
+
+        private void WriteTrueNASKey(string configDir, string keyContent)
+        {
+            string keyPath = Path.Combine(configDir, "truenas_key");
+            File.WriteAllText(keyPath, keyContent, new UTF8Encoding(false));
         }
 
         private string CalculateSHA256(string filePath)
