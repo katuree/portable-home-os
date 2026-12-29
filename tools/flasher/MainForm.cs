@@ -398,25 +398,192 @@ namespace HomeOSFlasher
 
         private void WriteImageToUSB(string imagePath, BackgroundWorker worker)
         {
-            // TODO: Implement raw disk write
-            // This requires:
-            // 1. Get the physical drive number from the selected USB drive
-            // 2. Open \\.\PHYSICALDRIVE{n} for raw write
-            // 3. Write the image file in chunks
-            // 4. Verify write completed
+            // Get the physical drive number from the selected USB drive
+            string selectedDrive = cboUSBDrive.SelectedItem.ToString();
+            int driveNumber = ExtractDriveNumber(selectedDrive);
             
-            throw new NotImplementedException("Raw disk write not yet implemented");
+            if (driveNumber < 0)
+            {
+                throw new InvalidOperationException("Could not determine physical drive number");
+            }
+            
+            // Safety check: verify this is still a USB drive and not a system disk
+            if (!IsSafeUSBDrive(driveNumber))
+            {
+                throw new InvalidOperationException("Safety check failed: drive is not a safe USB device");
+            }
+            
+            worker.ReportProgress(35, $"Opening \\\\.\\PHYSICALDRIVE{driveNumber} for writing...");
+            
+            try
+            {
+                // Open the physical drive for raw write
+                using (FileStream writeStream = new FileStream($"\\\\.\\PHYSICALDRIVE{driveNumber}", 
+                    FileMode.Open, FileAccess.Write, FileShare.Read))
+                using (FileStream readStream = File.OpenRead(imagePath))
+                {
+                    const int bufferSize = 4 * 1024 * 1024; // 4MB chunks
+                    byte[] buffer = new byte[bufferSize];
+                    long totalBytes = readStream.Length;
+                    long writtenBytes = 0;
+                    int lastPercent = 0;
+                    
+                    worker.ReportProgress(40, $"Writing {totalBytes / (1024 * 1024)}MB to USB...");
+                    
+                    int bytesRead;
+                    while ((bytesRead = readStream.Read(buffer, 0, bufferSize)) > 0)
+                    {
+                        writeStream.Write(buffer, 0, bytesRead);
+                        writtenBytes += bytesRead;
+                        
+                        int percent = (int)((writtenBytes * 100) / totalBytes);
+                        if (percent != lastPercent && percent % 5 == 0)
+                        {
+                            worker.ReportProgress(percent, $"Writing... {percent}%");
+                            lastPercent = percent;
+                        }
+                    }
+                    
+                    writeStream.Flush();
+                }
+                
+                worker.ReportProgress(65, "Write complete. Flushing...");
+                System.Threading.Thread.Sleep(2000); // Give drive time to flush
+            }
+            catch (UnauthorizedAccessException)
+            {
+                throw new UnauthorizedAccessException("Access denied. Ensure you're running as administrator and the drive is not write-protected.");
+            }
+            catch (IOException ex)
+            {
+                throw new IOException($"Failed to write to drive: {ex.Message}");
+            }
         }
 
         private void VerifyWrittenImage(string imagePath, BackgroundWorker worker)
         {
-            // TODO: Implement read-back verification
-            // This requires:
-            // 1. Read back the written data from the USB drive
-            // 2. Compare SHA-256 hash with original image
-            // 3. Report any mismatches
+            string selectedDrive = cboUSBDrive.SelectedItem.ToString();
+            int driveNumber = ExtractDriveNumber(selectedDrive);
             
-            throw new NotImplementedException("Read-back verification not yet implemented");
+            if (driveNumber < 0)
+            {
+                throw new InvalidOperationException("Could not determine physical drive number");
+            }
+            
+            worker.ReportProgress(75, "Reading back written data for verification...");
+            
+            try
+            {
+                // Calculate hash of original image
+                string originalHash = CalculateSHA256(imagePath);
+                
+                // Read back from the drive and calculate hash
+                string writtenHash;
+                using (FileStream readStream = new FileStream($"\\\\.\\PHYSICALDRIVE{driveNumber}", 
+                    FileMode.Open, FileAccess.Read, FileShare.Read))
+                using (FileStream imageStream = File.OpenRead(imagePath))
+                {
+                    using (SHA256 sha256 = SHA256.Create())
+                    {
+                        const int bufferSize = 4 * 1024 * 1024;
+                        byte[] buffer = new byte[bufferSize];
+                        long totalBytes = imageStream.Length;
+                        long readBytes = 0;
+                        
+                        int bytesRead;
+                        while ((bytesRead = readStream.Read(buffer, 0, bufferSize)) > 0)
+                        {
+                            sha256.TransformBlock(buffer, 0, bytesRead, null, 0);
+                            readBytes += bytesRead;
+                            
+                            if (readBytes >= totalBytes)
+                                break;
+                        }
+                        
+                        sha256.TransformFinalBlock(new byte[0], 0, 0);
+                        byte[] hash = sha256.Hash;
+                        
+                        StringBuilder sb = new StringBuilder();
+                        foreach (byte b in hash)
+                        {
+                            sb.Append(b.ToString("x2"));
+                        }
+                        writtenHash = sb.ToString();
+                    }
+                }
+                
+                worker.ReportProgress(90, "Comparing hashes...");
+                
+                if (originalHash != writtenHash)
+                {
+                    throw new InvalidOperationException(
+                        $"Verification FAILED!\nOriginal: {originalHash}\nWritten:  {writtenHash}");
+                }
+                
+                worker.ReportProgress(95, "Verification passed: hashes match");
+            }
+            catch (UnauthorizedAccessException)
+            {
+                throw new UnauthorizedAccessException("Access denied while reading drive for verification.");
+            }
+            catch (IOException ex)
+            {
+                throw new IOException($"Failed to read from drive for verification: {ex.Message}");
+            }
+        }
+
+        private int ExtractDriveNumber(string driveInfo)
+        {
+            // Extract drive number from string like "USB Device (14.9 GB) - \\.\PHYSICALDRIVE1"
+            try
+            {
+                int index = driveInfo.LastIndexOf("PHYSICALDRIVE");
+                if (index >= 0)
+                {
+                    string numStr = driveInfo.Substring(index + 13);
+                    int end = numStr.IndexOfAny(new char[] { ' ', '\r', '\n' });
+                    if (end > 0)
+                        numStr = numStr.Substring(0, end);
+                    return int.Parse(numStr);
+                }
+            }
+            catch
+            {
+                // Ignore parse errors
+            }
+            return -1;
+        }
+
+        private bool IsSafeUSBDrive(int driveNumber)
+        {
+            // Double-check that this drive is still a USB drive and not a system disk
+            try
+            {
+                ManagementObjectSearcher searcher = new ManagementObjectSearcher(
+                    $"SELECT * FROM Win32_DiskDrive WHERE Index={driveNumber}");
+                
+                foreach (ManagementObject drive in searcher.Get())
+                {
+                    string interfaceType = drive["InterfaceType"]?.ToString();
+                    if (interfaceType != "USB")
+                    {
+                        return false; // Not a USB drive
+                    }
+                    
+                    // Check if it's a boot disk
+                    string deviceId = drive["DeviceID"].ToString();
+                    if (IsBootDisk(deviceId))
+                    {
+                        return false; // System/boot disk
+                    }
+                }
+                
+                return true;
+            }
+            catch
+            {
+                return false; // If we can't verify, assume unsafe
+            }
         }
 
         private void Worker_ProgressChanged(object sender, ProgressChangedEventArgs e)
