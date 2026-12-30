@@ -1,0 +1,21 @@
+# Known Values for Build-Time Scanning (EXAMPLE FILE)
+# 
+# This is an EXAMPLE file showing the format.
+# Create your own known-values.txt (not committed) with real values.
+#
+# Format:
+# - One value per line
+# - Lines starting with # are comments
+# - Empty lines are ignored
+# - Values can be IP addresses, MAC addresses, hostnames, etc.
+#
+# The scan will fail if ANY of these values are found in the image.
+
+# Example values (FAKE - replace with your own)
+192.0.2.1
+198.51.100.100
+203.0.113.0
+00:00:00:00:00:00
+11:22:33:44:55:66
+example-hostname
+example.local
