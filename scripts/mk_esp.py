@@ -633,19 +633,23 @@ def patch_mbr(disk):
                 print("Backup GPT header CRC updated")
                 print("(GPT fixed via write_valid_gpt_header + MyGUID correction)")
                 # No need to patch MBR — GPT was already written above
-                # Update the protective MBR entry (LBA 0)
+                # Update the protective MBR entry (LBA 0) — single 0xEE entry only
+                disk_sectors = os.path.getsize(disk) // SECTOR
                 with open(disk, "r+b") as g2:
                     g2.seek(0)
                     mbr = bytearray(g2.read(512))
-                    mbr[446] = 0x00
-                    mbr[447:450] = b"\xff\xff\xff"
-                    mbr[450] = 0xEE
-                    mbr[451:454] = b"\xff\xff\xff"
+                    # Zero all 4 partition table entries first
+                    mbr[446:510] = b"\x00" * 64
+                    # Write single protective entry at index 0
+                    mbr[446] = 0x00           # boot flag
+                    mbr[447:450] = b"\x00\x02\x00"  # CHS start
+                    mbr[450] = 0xEE           # type = protective MBR
+                    mbr[451:454] = b"\xf0\xff\xff"  # CHS end
                     mbr[454:458] = struct.pack("<I", 1)
-                    disk_sectors = os.path.getsize(disk) // SECTOR
-                    mbr[458:462] = struct.pack("<I", disk_sectors)  # GPT: size = total disk sectors
+                    mbr[458:462] = struct.pack("<I", disk_sectors - 1)
+                    mbr[510] = 0x55; mbr[511] = 0xAA
                     g2.seek(0); g2.write(bytes(mbr)); g2.flush(); os.fsync(g2.fileno())
-                print("Protective MBR updated")
+                print("Protective MBR updated (single 0xEE entry)")
         else:
             # GPT mode: ensure valid GPT header exists, then patch partition entries
             g.seek(512)
@@ -788,33 +792,41 @@ def patch_mbr(disk):
             os.fsync(g.fileno())
             
             print("Protective MBR updated")
-            # Per UEFI spec, the protective entry MUST be entry 0 (index 0, base 446).
-            # Entry layout: boot@0, CHS-start@1-3, type@4, CHS-end@5-7,
-            #               LBA-start@8-11, size@12-15
+            # Per UEFI spec, write a SINGLE protective MBR entry (type 0xEE)
+            # covering the whole disk. Do NOT write hybrid MBR entries for
+            # real partitions — that was the cause of the old MBR/GPT collision
+            # failure (see docs/findings/2026-09-21-two-writer-mbr-collision.md).
+            # Preserve any existing boot code in bytes 0..445 (currently zero).
+            disk_sectors = os.path.getsize(disk) // SECTOR
             with open(disk, "r+b") as g2:
                 g2.seek(0)
                 mbr = bytearray(g2.read(512))
-                # Write a hybrid MBR mirroring all three GPT partitions:
-                # ESP=0xEF, swap=0x82, Linux root=0x83. OVMF discovers the
-                # ESP through 0xEF while Linux still enumerates p2/p3.
+                # Zero the partition table area (entries 0-3, bytes 446..509)
                 mbr[446:510] = b"\x00" * 64
-                for i, mbr_type in enumerate((0xEF, 0x82, 0x83)):
-                    off = i * 128
-                    start = struct.unpack_from("<Q", pe_data, off + 32)[0]
-                    end = struct.unpack_from("<Q", pe_data, off + 40)[0]
-                    size = end - start + 1
-                    pte = 446 + i * 16
-                    mbr[pte + 4] = mbr_type
-                    mbr[pte + 8:pte + 12] = struct.pack("<I", start)
-                    mbr[pte + 12:pte + 16] = struct.pack("<I", size)
+                # Write single protective entry at index 0 (base 446):
+                #   boot_flag=0, CHS-start=0, type=0xEE, CHS-end=0xFE/0xFF/0xFF,
+                #   LBA-start=1, LBA-count=disk_sectors-1
+                pte = 446
+                mbr[pte + 0] = 0x00          # boot flag
+                mbr[pte + 1:pte + 4] = b"\x00\x02\x00"  # CHS start (harmless)
+                mbr[pte + 4] = 0xEE           # type = protective MBR
+                mbr[pte + 5:pte + 8] = b"\xf0\xff\xff"  # CHS end (max)
+                mbr[pte + 8:pte + 12] = struct.pack("<I", 1)              # LBA start
+                mbr[pte + 12:pte + 16] = struct.pack("<I", disk_sectors - 1)  # LBA count
+                # Ensure 0x55AA signature
+                mbr[510] = 0x55; mbr[511] = 0xAA
                 g2.seek(0); g2.write(bytes(mbr)); g2.flush(); os.fsync(g2.fileno())
 
-                # Verify hybrid entries.
+                # Verify protective entry.
                 g2.seek(0)
                 mbr2 = bytearray(g2.read(512))
-                for i, mbr_type in enumerate((0xEF, 0x82, 0x83)):
-                    pte = 446 + i * 16
-                    assert mbr2[pte + 4] == mbr_type
+                assert mbr2[446 + 4] == 0xEE, "Protective MBR entry type not 0xEE"
+                assert mbr2[510:512] == b"\x55\xaa", "MBR signature missing"
+                # Verify NO other entries exist (entries 1-3 must be zero)
+                for i in range(1, 4):
+                    off = 446 + i * 16
+                    assert mbr2[off:off + 16] == b"\x00" * 16, \
+                        f"MBR entry {i} is not empty — hybrid MBR detected!"
 
             # Verify GPT partition entry
             with open(disk, "rb") as g2:

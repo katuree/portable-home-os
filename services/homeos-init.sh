@@ -10,11 +10,12 @@
 # functions without starting the supervisor (used by tests/run-tests.sh).
 
 # ---------- paths (env-overridable for tests; defaults are production) ----------
-CONF=${HOMEOS_CONF:-/etc/homeos/homeos.conf}
+# All settings read from HOMEOS_CFG partition mounted at /mnt/cfg
+CONF=${HOMEOS_CONF:-/mnt/cfg/homeos.conf}
 STATE_DIR=${HOMEOS_STATE_DIR:-/run/homeos}
 STATE=$STATE_DIR/state
-RDP_CREDS=${HOMEOS_RDP_CREDS:-/etc/homeos/rdp.creds}   # file with RDP_USER=/RDP_PASS= lines (0600, on USB)
-TSKEY=${HOMEOS_TS_KEY:-/etc/homeos/tailscale.key}      # Tailscale auth key (on USB)
+RDP_CREDS=${HOMEOS_RDP_CREDS:-/mnt/cfg/rdp.creds}   # file with RDP_USER=/RDP_PASS= lines
+TSKEY=${HOMEOS_TS_KEY:-/mnt/cfg/tailscale.key}      # Tailscale auth key
 TS_BIN=${HOMEOS_TS_BIN:-/usr/bin/tailscale}
 WOL_BIN=${HOMEOS_WOL_BIN:-/usr/bin/homeos-wol}
 UI_LOG=${HOMEOS_UI_LOG:-/dev/console}
@@ -44,7 +45,7 @@ if [ -f "$LOGFILE" ] && [ "$(wc -c < "$LOGFILE" 2>/dev/null || echo 0)" -gt 5242
   mv -f "$LOGFILE" "$LOGFILE.1" 2>/dev/null || true
 fi
 
-# config: /etc/homeos/homeos.conf (normally copied from USB by homeos-mount)
+# config: /mnt/cfg/homeos.conf (read directly from HOMEOS_CFG partition)
 # Parse safely — never execute config as shell code (prevents injection)
 if [ -r "$CONF" ]; then
   # Safe KEY=value parser: handles spaces, quotes, $ in values
