@@ -30,3 +30,5 @@ scripts/archive/
 # Real deployment config (contains home LAN details) — example file is tracked instead
 homeos.conf
 config/homeos.conf
+
+config/known-values.txt
