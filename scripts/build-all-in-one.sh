@@ -14,9 +14,10 @@ echo "Output image: $OUTPUT_IMG"
 echo "Build directory: $BUILD_DIR"
 echo ""
 
-# Step 1: Download alpine-make-vm-image
-echo "Step 1: Downloading alpine-make-vm-image..."
+# Step 1: Create build directory and download alpine-make-vm-image
+echo "Step 1: Creating build directory and downloading alpine-make-vm-image..."
 wsl -d Ubuntu -u root -- bash -c "
+    mkdir -p $BUILD_DIR
     cd $BUILD_DIR
     rm -f alpine-make-vm-image
     wget -q https://raw.githubusercontent.com/alpinelinux/alpine-make-vm-image/v0.13.4/alpine-make-vm-image
@@ -28,7 +29,6 @@ wsl -d Ubuntu -u root -- bash -c "
 echo ""
 echo "Step 2: Copying project files to WSL..."
 wsl -d Ubuntu -u root -- bash -c "
-    mkdir -p $BUILD_DIR
     cp /mnt/g/Obsidian_Vaults/Mugen/Projects/portable-home-os/scripts/setup-homeos-final.sh $BUILD_DIR/
     cp -r /mnt/g/Obsidian_Vaults/Mugen/Projects/portable-home-os/services $BUILD_DIR/
     cp -r /mnt/g/Obsidian_Vaults/Mugen/Projects/portable-home-os/ui $BUILD_DIR/
