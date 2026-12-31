@@ -28,6 +28,7 @@ apk add --no-cache \
     linux-lts \
     weston \
     weston-backend-drm \
+    weston-shell-kiosk \
     mesa-dri-gallium \
     mesa-egl \
     libinput \
@@ -37,6 +38,18 @@ apk add --no-cache \
     dbus \
     font-dejavu \
     busybox-extras
+
+# Verify Weston backend and shell modules exist
+echo "[2/10] Verifying Weston modules..."
+if [ ! -f /usr/lib/libweston-16/drm-backend.so ]; then
+    echo "ERROR: /usr/lib/libweston-16/drm-backend.so is missing"
+    exit 1
+fi
+if [ ! -f /usr/lib/weston/kiosk-shell.so ]; then
+    echo "ERROR: /usr/lib/weston/kiosk-shell.so is missing"
+    exit 1
+fi
+echo "Weston DRM backend and kiosk shell verified"
 
 # Install Chromium as Cog fallback
 echo "[3/10] Installing browser..."
@@ -70,7 +83,6 @@ chmod 0440 /etc/sudoers.d/homeos
 # Configure services
 echo "[6/10] Configuring services..."
 rc-update add networkmanager default 2>/dev/null || true
-rc-update add tailscale default
 rc-update add dbus default
 rc-update add seatd default
 rc-update add udev sysinit
