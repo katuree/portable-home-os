@@ -273,14 +273,14 @@ echo "GRUB installed and configured"
 
 # Ensure initramfs includes required features
 echo "[12/12] Configuring initramfs..."
-# Set mkinitfs features to include base, ext4, scsi, usb and keyboard
+# Set mkinitfs features to include base, ext4, scsi, usb, keyboard AND virtio
 cat > /etc/mkinitfs/mkinitfs.conf << 'EOF'
-features="base ext4 scsi usb keyboard"
+features="base ext4 scsi usb keyboard virtio"
 EOF
 
 # Regenerate initramfs with new features
 KVER=$(ls /lib/modules/ | head -1)
-mkinitfs -F "base ext4 scsi usb keyboard" "$KVER"
+mkinitfs -F "base ext4 scsi usb keyboard virtio" "$KVER"
 
 echo "Initramfs regenerated for kernel $KVER"
 echo "=== HomeOS final setup complete ==="
