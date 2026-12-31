@@ -50,12 +50,21 @@ apk del --no-cache openssh-server openssh-client-common openssh-sftp-server 2>/d
 rm -f /etc/ssh/ssh_host_* 2>/dev/null || true
 rm -f /etc/init.d/sshd 2>/dev/null || true
 
-# Create homeos user
+# Create homeos user (locked password, no NOPASSWD)
 echo "[5/10] Creating homeos user..."
 adduser -D homeos
-echo "homeos:homeos" | chpasswd
+# Lock the password (no login allowed) - ignore if already locked
+passwd -l homeos 2>/dev/null || true
 addgroup homeos wheel
-echo "homeos ALL=(ALL) NOPASSWD:ALL" >> /etc/sudoers
+# Only allow specific commands the dashboard needs
+cat > /etc/sudoers.d/homeos << 'EOF'
+# HomeOS dashboard user - limited sudo access
+homeos ALL=(ALL) NOPASSWD: /usr/bin/tailscale up, /usr/bin/tailscale down, /usr/bin/tailscale status
+homeos ALL=(ALL) NOPASSWD: /usr/bin/systemctl restart homeos-*, /usr/bin/systemctl stop homeos-*
+homeos ALL=(ALL) NOPASSWD: /usr/bin/nmcli device *, /usr/bin/nmcli connection *
+homeos ALL=(ALL) NOPASSWD: /usr/sbin/wakeonlan *
+EOF
+chmod 0440 /etc/sudoers.d/homeos
 
 # Configure services
 echo "[6/10] Configuring services..."
@@ -90,40 +99,53 @@ mkdir -p /etc/weston
 mkdir -p /etc/homeos
 mkdir -p /etc/init.d
 
-# Install service scripts
-if [ -f /mnt/services/homeos-ui.sh ]; then
-    install -m 0755 /mnt/services/homeos-ui.sh /usr/bin/homeos-ui
-fi
-if [ -f /mnt/services/homeos-autologin.sh ]; then
-    install -m 0755 /mnt/services/homeos-autologin.sh /sbin/homeos-autologin
-fi
-if [ -f /mnt/services/homeos-statusd.sh ]; then
-    install -m 0755 /mnt/services/homeos-statusd.sh /usr/bin/homeos-statusd
-fi
-if [ -f /mnt/services/homeos-control.cgi ]; then
-    install -m 0755 /mnt/services/homeos-control.cgi /usr/libexec/homeos-ui/homeos-control.cgi
-fi
-if [ -f /mnt/services/homeos-ui.openrc ]; then
-    install -m 0755 /mnt/services/homeos-ui.openrc /etc/init.d/homeos-ui
-fi
-if [ -f /mnt/services/homeos-statusd.openrc ]; then
-    install -m 0755 /mnt/services/homeos-statusd.openrc /etc/init.d/homeos-statusd
-fi
+# Install service scripts - FAIL if any file is missing
+echo "Installing service scripts..."
+for f in homeos-ui.sh homeos-autologin.sh homeos-statusd.sh homeos-control.cgi \
+         homeos-ui.openrc homeos-statusd.openrc homeos-mount.sh homeos-init.sh \
+         homeos-wol.sh homeos-init.openrc tailscaled.openrc; do
+    if [ ! -f "/mnt/services/$f" ]; then
+        echo "ERROR: Missing required service file: /mnt/services/$f"
+        exit 1
+    fi
+done
 
-# Install UI files
-if [ -f /mnt/ui/homeos-dashboard.html ]; then
-    install -m 0644 /mnt/ui/homeos-dashboard.html /usr/share/homeos-ui/
+install -m 0755 /mnt/services/homeos-ui.sh /usr/bin/homeos-ui
+install -m 0755 /mnt/services/homeos-autologin.sh /sbin/homeos-autologin
+install -m 0755 /mnt/services/homeos-statusd.sh /usr/bin/homeos-statusd
+install -m 0755 /mnt/services/homeos-control.cgi /usr/libexec/homeos-ui/homeos-control.cgi
+install -m 0755 /mnt/services/homeos-mount.sh /usr/bin/homeos-mount
+install -m 0755 /mnt/services/homeos-init.sh /usr/bin/homeos-init
+install -m 0755 /mnt/services/homeos-wol.sh /usr/bin/homeos-wol
+
+install -m 0755 /mnt/services/homeos-ui.openrc /etc/init.d/homeos-ui
+install -m 0755 /mnt/services/homeos-statusd.openrc /etc/init.d/homeos-statusd
+install -m 0755 /mnt/services/homeos-init.openrc /etc/init.d/homeos-init
+install -m 0755 /mnt/services/tailscaled.openrc /etc/init.d/tailscaled
+
+# Install UI files - FAIL if missing
+echo "Installing UI files..."
+for f in homeos-dashboard.html background.svg; do
+    if [ ! -f "/mnt/ui/$f" ]; then
+        echo "ERROR: Missing required UI file: /mnt/ui/$f"
+        exit 1
+    fi
+done
+
+install -m 0644 /mnt/ui/homeos-dashboard.html /usr/share/homeos-ui/
+install -m 0644 /mnt/ui/background.svg /usr/share/homeos-ui/
+
+if [ ! -f "/mnt/config/weston.ini" ]; then
+    echo "ERROR: Missing required config file: /mnt/config/weston.ini"
+    exit 1
 fi
-if [ -f /mnt/ui/background.svg ]; then
-    install -m 0644 /mnt/ui/background.svg /usr/share/homeos-ui/
-fi
-if [ -f /mnt/config/weston.ini ]; then
-    install -m 0644 /mnt/config/weston.ini /etc/weston/
-fi
+install -m 0644 /mnt/config/weston.ini /etc/weston/
 
 # Enable HomeOS services
-rc-update add homeos-ui default 2>/dev/null || true
-rc-update add homeos-statusd default 2>/dev/null || true
+rc-update add homeos-ui default
+rc-update add homeos-statusd default
+rc-update add homeos-init default
+rc-update add tailscaled default
 
 # Configure autologin for tty1
 if [ -f /etc/inittab ]; then
@@ -191,15 +213,42 @@ if [ ! -f "$ESP_MOUNT/EFI/BOOT/BOOTX64.EFI" ]; then
 fi
 echo "BOOTX64.EFI verified"
 
-# Get root filesystem UUID
-ROOT_UUID=$(blkid -s UUID -o value $(mount | grep 'on / ' | awk '{print $1}') 2>/dev/null || echo "")
-if [ -z "$ROOT_UUID" ]; then
-    echo "Warning: Could not determine root UUID, using /dev/root"
-    ROOT_DEVICE="/dev/root"
-else
-    ROOT_DEVICE="UUID=$ROOT_UUID"
-    echo "Root UUID: $ROOT_UUID"
+# Get ESP UUID (where kernel and initramfs are located)
+# During chroot, we need to get the UUID from the device, not the mount point
+ESP_DEV=$(mount | grep 'on /boot ' | awk '{print $1}' | head -1)
+if [ -z "$ESP_DEV" ]; then
+    echo "ERROR: Could not find ESP device mounted at /boot"
+    echo "Mount table:"
+    mount | head -20
+    exit 1
 fi
+# Extract UUID using sed (BusyBox-compatible)
+ESP_UUID=$(blkid "$ESP_DEV" 2>/dev/null | sed -n 's/.*UUID="\([^"]*\)".*/\1/p' || echo "")
+if [ -z "$ESP_UUID" ]; then
+    echo "ERROR: Could not determine ESP UUID from device $ESP_DEV"
+    echo "blkid output:"
+    blkid "$ESP_DEV" 2>/dev/null || echo "blkid failed"
+    exit 1
+fi
+echo "ESP device: $ESP_DEV"
+echo "ESP UUID: $ESP_UUID"
+
+# Get root filesystem UUID
+ROOT_DEV=$(mount | grep 'on / ' | awk '{print $1}' | head -1)
+if [ -z "$ROOT_DEV" ]; then
+    echo "ERROR: Could not find root device"
+    exit 1
+fi
+# Extract UUID using sed
+ROOT_UUID=$(blkid "$ROOT_DEV" 2>/dev/null | sed -n 's/.*UUID="\([^"]*\)".*/\1/p' || echo "")
+if [ -z "$ROOT_UUID" ]; then
+    echo "ERROR: Could not determine root UUID from device $ROOT_DEV"
+    echo "blkid output:"
+    blkid "$ROOT_DEV" 2>/dev/null || echo "blkid failed"
+    exit 1
+fi
+echo "Root device: $ROOT_DEV"
+echo "Root UUID: $ROOT_UUID"
 
 # Create GRUB configuration
 mkdir -p /boot/grub
@@ -210,31 +259,28 @@ set default=0
 menuentry "HomeOS" {
     load_video
     insmod part_gpt
+    insmod fat
     insmod ext2
-    search --no-floppy --fs-uuid --set=root $ROOT_UUID
-    linux /boot/vmlinuz-lts root=$ROOT_DEVICE rw console=tty0 console=ttyS0,115200
-    initrd /boot/initramfs-lts
+    # Search for ESP by UUID (where kernel and initramfs are)
+    search --no-floppy --fs-uuid --set=root $ESP_UUID
+    # Load kernel and initramfs from ESP root
+    linux /vmlinuz-lts root=UUID=$ROOT_UUID rw console=tty0 console=ttyS0,115200 modules=sd-mod,usb-storage,ext4
+    initrd /initramfs-lts
 }
 EOF
 
 echo "GRUB installed and configured"
 
-# Ensure initramfs includes USB and ext4 support
+# Ensure initramfs includes required features
 echo "[12/12] Configuring initramfs..."
-cat >> /etc/mkinitfs/features.d/usb.modules << 'EOF'
-usb
-usbhid
-uhci-hcd
-ehci-hcd
-xhci-hcd
-EOF
-
-cat >> /etc/mkinitfs/features.d/filesystems.modules << 'EOF'
-ext4
-vfat
+# Set mkinitfs features to include base, ext4, scsi, usb and keyboard
+cat > /etc/mkinitfs/mkinitfs.conf << 'EOF'
+features="base ext4 scsi usb keyboard"
 EOF
 
 # Regenerate initramfs with new features
-mkinitfs -F "base boot cryptroot keyboard" $(ls /lib/modules/)
+KVER=$(ls /lib/modules/ | head -1)
+mkinitfs -F "base ext4 scsi usb keyboard" "$KVER"
 
+echo "Initramfs regenerated for kernel $KVER"
 echo "=== HomeOS final setup complete ==="

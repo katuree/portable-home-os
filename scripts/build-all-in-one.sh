@@ -69,12 +69,17 @@ wsl -d Ubuntu -u root -- bash -c "
     # Create partition 3 (HOMEOS_CFG)
     sgdisk -n 3:0:+64M -t 3:0700 -c 3:HOMEOS_CFG /tmp/homeos-final.img
     
-    # Get the start sector of partition 3
-    start=\$(sgdisk -i 3 /tmp/homeos-final.img | grep 'First sector:' | awk '{print \$3}')
-    echo \"Partition 3 starts at sector: \$start\"
+    # Get the start sector of partition 3 using awk
+    START_SECTOR=\$(sgdisk -i 3 /tmp/homeos-final.img | awk '/First sector:/ {print \$3}')
+    echo \"Partition 3 starts at sector: \$START_SECTOR\"
     
-    # Format as FAT32
-    mkfs.vfat -F 32 -s 1 -n HOMEOS_CFG --offset=\$start /tmp/homeos-final.img 65536
+    if [ -z \"\$START_SECTOR\" ]; then
+        echo 'ERROR: Could not determine partition 3 start sector'
+        exit 1
+    fi
+    
+    # Format as FAT32 using the sector number directly
+    mkfs.vfat -F 32 -s 1 -n HOMEOS_CFG --offset=\$START_SECTOR /tmp/homeos-final.img 65536
     
     echo ''
     echo '=== Partition Table ==='
@@ -98,6 +103,30 @@ wsl -d Ubuntu -u root -- bash -c "
     bash scripts/scan-known-values.sh $OUTPUT_IMG
 " || {
     echo "Secret scan failed!"
+    exit 1
+}
+
+# Step 7: Boot test in QEMU
+echo ""
+echo "Step 7: Boot testing in QEMU..."
+wsl -d Ubuntu -u root -- bash -c "
+    # Create a test copy
+    cp $OUTPUT_IMG /tmp/homeos-test.img
+    
+    # Boot in QEMU with serial console
+    timeout 120 qemu-system-x86_64 \
+        -machine q35 -cpu qemu64 -m 2G \
+        -drive if=pflash,format=raw,unit=0,file=/usr/share/OVMF/OVMF_CODE_4M.fd,readonly=on \
+        -drive if=pflash,format=raw,unit=1,file=/tmp/OVMF_VARS_4M.fd \
+        -drive file=/tmp/homeos-test.img,format=raw,if=virtio \
+        -nographic -no-reboot -serial mon:stdio \
+        2>&1 | tee /tmp/boot-test.log | head -200
+    
+    echo ''
+    echo '=== Boot test completed ==='
+    echo 'Log saved to: /tmp/boot-test.log'
+" || {
+    echo "Boot test failed or timed out"
     exit 1
 }
 
