@@ -27,6 +27,7 @@ apk add --no-cache \
     linux-firmware \
     linux-lts \
     weston \
+    weston-backend-drm \
     mesa-dri-gallium \
     mesa-egl \
     libinput \
