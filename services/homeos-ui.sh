@@ -95,36 +95,18 @@ case "${1:-start}" in
     serve
     if command -v weston >/dev/null 2>&1 && { command -v cog >/dev/null 2>&1 || command -v chromium >/dev/null 2>&1; }; then
       export XDG_RUNTIME_DIR=/run/user/0; mkdir -p "$XDG_RUNTIME_DIR"; chmod 700 "$XDG_RUNTIME_DIR"
-      BACKEND=""
-      CMDLINE=$(cat /proc/cmdline 2>/dev/null || true)
-      # nomodeset disables reliable DRM/KMS on many physical GPUs. Prefer the
-      # framebuffer backend in that mode; never select DRM merely because
-      # /dev/dri/card0 exists, since Weston can then fail and leave a black VT.
-      if printf '%s' "$CMDLINE" | grep -qw nomodeset; then
-        if [ -e /dev/fb0 ] && [ -e /usr/lib/libweston-14/fbdev-backend.so ]; then
-          BACKEND=fbdev
-          weston --backend=fbdev-backend.so --device=/dev/fb0 --log=$LOGDIR/weston.log &
-        fi
-      elif [ -e /dev/dri/card0 ] && [ -e /usr/lib/libweston-14/drm-backend.so ]; then
-        # simpledrm/efifb can expose card0 without a real KMS driver. Prefer
-        # fbdev in that case; it keeps the dashboard visible while nouveau/i915
-        # are unavailable or still initializing.
-        DRM_DRIVER=$(basename "$(readlink /sys/class/drm/card0/device/driver 2>/dev/null || true)")
-        if [ "$DRM_DRIVER" = "simple-framebuffer" ] || [ -z "$DRM_DRIVER" ]; then
-          if [ -e /dev/fb0 ] && [ -e /usr/lib/libweston-14/fbdev-backend.so ]; then
-            BACKEND=fbdev
-            weston --backend=fbdev-backend.so --device=/dev/fb0 --log=$LOGDIR/weston.log &
-          fi
-        else
-          BACKEND=drm
-          weston --backend=drm-backend.so --shell=kiosk-shell.so --continue-without-input --log=$LOGDIR/weston.log &
-        fi
-      elif [ -e /dev/fb0 ] && [ -e /usr/lib/libweston-14/fbdev-backend.so ]; then
-        BACKEND=fbdev
-        weston --backend=fbdev-backend.so --device=/dev/fb0 --log=$LOGDIR/weston.log &
-      fi
-      if [ -n "$BACKEND" ]; then
+      # Weston 16 uses DRM backend only (fbdev removed). Use kiosk shell.
+      if [ -e /dev/dri/card0 ]; then
+        echo "Starting Weston with DRM backend and kiosk shell..." > "$LOGDIR/weston-start.log"
+        weston --backend=drm --shell=kiosk --continue-without-input --log=$LOGDIR/weston.log &
         WESTON_PID=$!
+      else
+        echo "No DRM device found (/dev/dri/card0); falling back to text status UI." > "$LOGDIR/weston-start.log"
+        fallback_status
+      fi
+      
+      # Launch browser (cog or chromium) once Weston is up
+      if [ -n "${WESTON_PID:-}" ]; then
         i=0
         while [ "$i" -lt 10 ]; do
           for sock in "$XDG_RUNTIME_DIR"/wayland-*; do
@@ -135,33 +117,24 @@ case "${1:-start}" in
           sleep 1
           i=$((i + 1))
         done
-        if [ -z "${WAYLAND_DISPLAY:-}" ]; then
-          echo "Weston $BACKEND backend failed; falling back to text status UI." > /run/homeos-ui/gui-missing
-          kill "$WESTON_PID" 2>/dev/null || true
-          if [ -x /usr/bin/homeos-statusd ]; then
-          fallback_status
-          fi
+        if [ -n "${WAYLAND_DISPLAY:-}" ]; then
+          echo "Weston started, launching browser..." >> "$LOGDIR/weston-start.log"
           while :; do
-            st=$(cat "$STATE" 2>/dev/null || echo BOOT)
-            printf '\033[2J\033[HPortable Home OS\nState: %s\nNetwork: %s\n' "$st" "$(cat /run/homeos/net 2>/dev/null || echo pending)" > /dev/console
+            if ! kill -0 "$WESTON_PID" 2>/dev/null; then
+              echo "Weston exited; falling back to text status UI." > /run/homeos-ui/gui-missing
+              fallback_status
+            fi
+            if command -v cog >/dev/null 2>&1; then
+              cog --platform=wayland --fullscreen "http://127.0.0.1:$PORT/index.html" >>$LOGDIR/browser.log 2>&1
+            else
+              chromium --no-sandbox --disable-gpu --no-first-run --no-default-browser-check --kiosk --ozone-platform=wayland --user-data-dir=/run/homeos-ui/chromium "http://127.0.0.1:$PORT/index.html" >>$LOGDIR/browser.log 2>&1
+            fi
             sleep 2
           done
-        fi
-        while :; do
-          if ! kill -0 "$WESTON_PID" 2>/dev/null; then
-            echo "Weston exited; falling back to text status UI." > /run/homeos-ui/gui-missing
+        else
+          echo "Weston failed to start; falling back to text status UI." > /run/homeos-ui/gui-missing
           fallback_status
-          fi
-          if command -v cog >/dev/null 2>&1; then
-            cog --platform=wayland --fullscreen "http://127.0.0.1:$PORT/index.html" >$LOGDIR/browser.log 2>&1
-          else
-            chromium --no-sandbox --disable-gpu --no-first-run --no-default-browser-check --kiosk --ozone-platform=wayland --user-data-dir=/run/homeos-ui/chromium "http://127.0.0.1:$PORT/index.html" >$LOGDIR/browser.log 2>&1
-          fi
-          sleep 2
-        done
-      else
-        echo 'Weston backend unavailable; falling back to text status UI.' > /run/homeos-ui/gui-missing
-        fallback_status
+        fi
       fi
     else
       echo 'GUI dependencies missing: install weston plus cog or chromium' > /run/homeos-ui/gui-missing

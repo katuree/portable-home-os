@@ -6,16 +6,18 @@ set -e
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(dirname "$SCRIPT_DIR")"
 OUTPUT_IMG="/home/ganesh/homeos-final.img"
+BUILD_DIR="/root/homeos-build"
 
 echo "=== Building Complete HomeOS Image (All-in-One) ==="
 echo "Project root: $PROJECT_ROOT"
 echo "Output image: $OUTPUT_IMG"
+echo "Build directory: $BUILD_DIR"
 echo ""
 
 # Step 1: Download alpine-make-vm-image
 echo "Step 1: Downloading alpine-make-vm-image..."
 wsl -d Ubuntu -u root -- bash -c "
-    cd /tmp
+    cd $BUILD_DIR
     rm -f alpine-make-vm-image
     wget -q https://raw.githubusercontent.com/alpinelinux/alpine-make-vm-image/v0.13.4/alpine-make-vm-image
     chmod +x alpine-make-vm-image
@@ -26,20 +28,20 @@ wsl -d Ubuntu -u root -- bash -c "
 echo ""
 echo "Step 2: Copying project files to WSL..."
 wsl -d Ubuntu -u root -- bash -c "
-    mkdir -p /tmp/homeos-build
-    cp /mnt/g/Obsidian_Vaults/Mugen/Projects/portable-home-os/scripts/setup-homeos-final.sh /tmp/homeos-build/
-    cp -r /mnt/g/Obsidian_Vaults/Mugen/Projects/portable-home-os/services /tmp/homeos-build/
-    cp -r /mnt/g/Obsidian_Vaults/Mugen/Projects/portable-home-os/ui /tmp/homeos-build/
-    cp -r /mnt/g/Obsidian_Vaults/Mugen/Projects/portable-home-os/config /tmp/homeos-build/
-    chmod +x /tmp/homeos-build/setup-homeos-final.sh
+    mkdir -p $BUILD_DIR
+    cp /mnt/g/Obsidian_Vaults/Mugen/Projects/portable-home-os/scripts/setup-homeos-final.sh $BUILD_DIR/
+    cp -r /mnt/g/Obsidian_Vaults/Mugen/Projects/portable-home-os/services $BUILD_DIR/
+    cp -r /mnt/g/Obsidian_Vaults/Mugen/Projects/portable-home-os/ui $BUILD_DIR/
+    cp -r /mnt/g/Obsidian_Vaults/Mugen/Projects/portable-home-os/config $BUILD_DIR/
+    chmod +x $BUILD_DIR/setup-homeos-final.sh
 "
 
 # Step 3: Build the image
 echo ""
 echo "Step 3: Building image with alpine-make-vm-image..."
 wsl -d Ubuntu -u root -- bash -c "
-    cd /tmp && \
-    rm -f /tmp/homeos-final.img && \
+    cd $BUILD_DIR && \
+    rm -f $BUILD_DIR/homeos-final.img && \
     ./alpine-make-vm-image \
         --image-format raw \
         --image-size 8G \
@@ -47,11 +49,11 @@ wsl -d Ubuntu -u root -- bash -c "
         --kernel-flavor lts \
         --branch v3.25 \
         --script-chroot \
-        /tmp/homeos-final.img \
-        /tmp/homeos-build/setup-homeos-final.sh
-" 2>&1 | tee /tmp/build-all-in-one.log
+        $BUILD_DIR/homeos-final.img \
+        $BUILD_DIR/setup-homeos-final.sh
+" 2>&1 | tee $BUILD_DIR/build-all-in-one.log
 
-if [ ! -f /tmp/homeos-final.img ]; then
+if [ ! -f $BUILD_DIR/homeos-final.img ]; then
     echo "Error: Image build failed"
     exit 1
 fi
@@ -61,16 +63,16 @@ echo ""
 echo "Step 4: Adding HOMEOS_CFG partition..."
 wsl -d Ubuntu -u root -- bash -c "
     # Extend the image by 128MB to make room for HOMEOS_CFG
-    truncate -s +128M /tmp/homeos-final.img
+    truncate -s +128M $BUILD_DIR/homeos-final.img
     
     # Move backup GPT to end of disk
-    sgdisk -e /tmp/homeos-final.img
+    sgdisk -e $BUILD_DIR/homeos-final.img
     
     # Create partition 3 (HOMEOS_CFG)
-    sgdisk -n 3:0:+64M -t 3:0700 -c 3:HOMEOS_CFG /tmp/homeos-final.img
+    sgdisk -n 3:0:+64M -t 3:0700 -c 3:HOMEOS_CFG $BUILD_DIR/homeos-final.img
     
     # Get the start sector of partition 3 using awk
-    START_SECTOR=\$(sgdisk -i 3 /tmp/homeos-final.img | awk '/First sector:/ {print \$3}')
+    START_SECTOR=\$(sgdisk -i 3 $BUILD_DIR/homeos-final.img | awk '/First sector:/ {print \$3}')
     echo \"Partition 3 starts at sector: \$START_SECTOR\"
     
     if [ -z \"\$START_SECTOR\" ]; then
@@ -79,18 +81,18 @@ wsl -d Ubuntu -u root -- bash -c "
     fi
     
     # Format as FAT32 using the sector number directly
-    mkfs.vfat -F 32 -s 1 -n HOMEOS_CFG --offset=\$START_SECTOR /tmp/homeos-final.img 65536
+    mkfs.vfat -F 32 -s 1 -n HOMEOS_CFG --offset=\$START_SECTOR $BUILD_DIR/homeos-final.img 65536
     
     echo ''
     echo '=== Partition Table ==='
-    sgdisk -p /tmp/homeos-final.img
+    sgdisk -p $BUILD_DIR/homeos-final.img
 "
 
 # Step 5: Copy to final location and set ownership
 echo ""
 echo "Step 5: Copying to final location..."
 wsl -d Ubuntu -u root -- bash -c "
-    cp /tmp/homeos-final.img $OUTPUT_IMG
+    cp $BUILD_DIR/homeos-final.img $OUTPUT_IMG
     chown ganesh:ganesh $OUTPUT_IMG
     ls -lh $OUTPUT_IMG
 "

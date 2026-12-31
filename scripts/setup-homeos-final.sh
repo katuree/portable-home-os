@@ -73,6 +73,8 @@ rc-update add tailscale default
 rc-update add dbus default
 rc-update add seatd default
 rc-update add udev sysinit
+rc-update add udev-trigger sysinit
+rc-update add udev-settle sysinit
 
 # Set hostname
 echo "homeos" > /etc/hostname

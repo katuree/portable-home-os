@@ -80,6 +80,11 @@ if [ -r "$CONF" ]; then
   done < "$CONF"
 fi
 
+# Extract HOME_PC_ADDRESS from config if present (for display in dashboard)
+if [ -z "${HOME_PC_ADDRESS:-}" ]; then
+  HOME_PC_ADDRESS=$(grep -E '^[[:space:]]*HOME_PC_ADDRESS[[:space:]]*=' "$CONF" 2>/dev/null | sed 's/^[^=]*=[[:space:]]*//' | sed 's/^"\(.*\)"$/\1/' | sed "s/^'\(.*\)'$/\1/" | head -1)
+fi
+
 HOME_PC_ADDRESS=${HOME_PC_ADDRESS:-}
 HOME_PC_RDP_PORT=${HOME_PC_RDP_PORT:-3389}
 RECONNECT_DELAY=${RECONNECT_DELAY:-5}
