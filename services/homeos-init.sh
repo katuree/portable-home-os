@@ -277,6 +277,27 @@ if [ -z "$HOME_PC_ADDRESS" ] || [ "$HOME_PC_ADDRESS" = "home-pc" ]; then
   HOME_PC_ADDRESS=${HOME_PC_TAILNET_IP:-$HOME_PC_ADDRESS}
 fi
 
+# Check if configured: config file must exist and have required settings
+if [ ! -r "$CONF" ]; then
+  set_state NOT_CONFIGURED
+  say "No configuration found at $CONF"
+  say "System is not configured. Create $CONF with HOME_PC_ADDRESS, HOME_PC_MAC, etc."
+  # Stay in NOT_CONFIGURED state, don't try to connect
+  while true; do
+    sleep 10
+  done
+fi
+
+# Check for required config values
+if [ -z "$HOME_PC_ADDRESS" ] && [ -z "$HOME_PC_TAILNET_IP" ]; then
+  set_state NOT_CONFIGURED
+  say "Configuration incomplete: HOME_PC_ADDRESS or HOME_PC_TAILNET_IP required"
+  say "Edit $CONF to configure the system"
+  while true; do
+    sleep 10
+  done
+fi
+
 if [ "${HOMEOS_RECOVERY:-0}" = "1" ]; then
   set_state RECOVERY
   say "recovery shell"

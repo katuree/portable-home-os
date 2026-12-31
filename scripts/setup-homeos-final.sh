@@ -103,7 +103,7 @@ mkdir -p /etc/init.d
 echo "Installing service scripts..."
 for f in homeos-ui.sh homeos-autologin.sh homeos-statusd.sh homeos-control.cgi \
          homeos-ui.openrc homeos-statusd.openrc homeos-mount.sh homeos-init.sh \
-         homeos-wol.sh homeos-init.openrc tailscaled.openrc; do
+         homeos-wol.sh homeos-init.openrc; do
     if [ ! -f "/mnt/services/$f" ]; then
         echo "ERROR: Missing required service file: /mnt/services/$f"
         exit 1
@@ -121,7 +121,21 @@ install -m 0755 /mnt/services/homeos-wol.sh /usr/bin/homeos-wol
 install -m 0755 /mnt/services/homeos-ui.openrc /etc/init.d/homeos-ui
 install -m 0755 /mnt/services/homeos-statusd.openrc /etc/init.d/homeos-statusd
 install -m 0755 /mnt/services/homeos-init.openrc /etc/init.d/homeos-init
-install -m 0755 /mnt/services/tailscaled.openrc /etc/init.d/tailscaled
+
+# Create tailscaled service file (binary is at /usr/sbin/tailscaled, not /usr/bin/tailscaled)
+cat > /etc/init.d/tailscaled << 'EOF'
+#!/sbin/openrc-run
+description="Tailscale daemon"
+command="/usr/sbin/tailscaled"
+command_args="--state=/var/lib/tailscale/tailscaled.state"
+command_background=true
+pidfile="/run/tailscaled.pid"
+depend() {
+ need net
+ after networking
+}
+EOF
+chmod 0755 /etc/init.d/tailscaled
 
 # Install UI files - FAIL if missing
 echo "Installing UI files..."
@@ -156,7 +170,8 @@ fi
 echo "[9/10] Creating fstab..."
 cat > /etc/fstab << 'EOF'
 # /etc/fstab: static file system information
-/dev/root    /               ext4    defaults        1 1
+devtmpfs  /dev  devtmpfs  defaults  0  0
+/dev/root    /               ext4    defaults        1  1
 EOF
 
 # SECURITY: Clean up any baked-in secrets
