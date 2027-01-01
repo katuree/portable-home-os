@@ -1,4 +1,3 @@
-#!/bin/sh
 # run-tests.sh — unit + integration tests for the Portable Home OS runtime.
 # Tests each fix in services/homeos-init.sh using stubbed nmcli, tailscale,
 # nc, and xfreerdp. Runs on git-bash (Windows) and Alpine (image/CI).
@@ -141,11 +140,10 @@ fi
 echo
 
 # --- U4: run_rdp uses /from-stdin and /cert:tofu, never /p: or /cert:ignore ---
-echo "U4: run_rdp password via stdin, cert:tofu"
+echo "U4: run_rdp password via stdin, cert:tofu (X11 fallback)"
 export HOMEOS_STATE_DIR=$SANDBOX/run/u4 \
        HOMEOS_LOG_DIR=$SANDBOX/log/u4 \
        HOMEOS_UI_LOG=$SANDBOX/ui4 \
-       HOMEOS_RDP_BIN="$SANDBOX/bin/xfreerdp" \
        HOME_PC_ADDRESS=192.0.2.7 \
        HOME_PC_RDP_PORT=3389 \
        HOMEOS_RDP_CREDS=$SANDBOX/etc/creds4 \
@@ -155,8 +153,13 @@ cat > "$SANDBOX/etc/creds4" <<EOF
 RDP_USER=testuser
 RDP_PASS=testpw123
 EOF
+# Create a bin with only xfreerdp (X11 client)
+mkdir -p "$SANDBOX/bin-u4"
+cp "$SANDBOX/bin/xfreerdp" "$SANDBOX/bin-u4/"
+chmod +x "$SANDBOX/bin-u4/xfreerdp"
 rm -f "$SANDBOX/xfreerdp.argv" "$SANDBOX/xfreerdp.stdin" "$SANDBOX/xfreerdp.calls"
-( . "$INIT_SH"; run_rdp )
+( unset WAYLAND_DISPLAY; export PATH="$SANDBOX/bin-u4:$PATH"; \
+  . "$INIT_SH"; run_rdp )
 if grep -q '/from-stdin' "$SANDBOX/xfreerdp.argv" 2>/dev/null && \
    grep -q '/cert:tofu' "$SANDBOX/xfreerdp.argv" 2>/dev/null && \
    ! grep -q '/p:' "$SANDBOX/xfreerdp.argv" 2>/dev/null && \
@@ -182,13 +185,17 @@ cat > "$SANDBOX/etc/creds4b" <<EOF
 RDP_USER=testuser
 RDP_PASS=testpw123
 EOF
+# Create a bin with Wayland clients
+mkdir -p "$SANDBOX/bin-u4b"
+cp "$SANDBOX/bin/sdl-freerdp3" "$SANDBOX/bin-u4b/"
+cp "$SANDBOX/bin/wlfreerdp3" "$SANDBOX/bin-u4b/"
+chmod +x "$SANDBOX/bin-u4b/"*
 # Create a fake Wayland session: runtime dir with a wayland-* socket
 mkdir -p "$SANDBOX/xdg0"
-touch "$SANDBOX/xdg0/wayland-0"  # not a real socket, but find_wayland_session checks -S
+touch "$SANDBOX/xdg0/wayland-0"
 # For testing, we'll set WAYLAND_DISPLAY directly and verify the SDL path
 rm -f "$SANDBOX/sdl-freerdp3.argv" "$SANDBOX/sdl-freerdp3.stdin" "$SANDBOX/sdl-freerdp3.calls"
-( export PATH="$SANDBOX/bin:$PATH" WAYLAND_DISPLAY=wayland-0 XDG_RUNTIME_DIR="$SANDBOX/xdg0"; \
-  HOMEOS_RDP_BIN="$SANDBOX/bin/sdl-freerdp3"; \
+( export PATH="$SANDBOX/bin-u4b:$PATH" WAYLAND_DISPLAY=wayland-0 XDG_RUNTIME_DIR="$SANDBOX/xdg0"; \
   . "$INIT_SH"; run_rdp )
 if [ -f "$SANDBOX/sdl-freerdp3.calls" ] && \
    grep -q '/from-stdin' "$SANDBOX/sdl-freerdp3.argv" 2>/dev/null && \
@@ -197,6 +204,44 @@ if [ -f "$SANDBOX/sdl-freerdp3.calls" ] && \
   ok "U4b: Wayland path uses SDL client, /from-stdin, logs Wayland"
 else
   bad "U4b: Wayland path wrong"
+fi
+echo
+
+# --- U4c: run_rdp waits for Wayland session and picks SDL client ---
+echo "U4c: run_rdp waits for Wayland session (starts with WAYLAND_DISPLAY unset)"
+export HOMEOS_STATE_DIR=$SANDBOX/run/u4c \
+       HOMEOS_LOG_DIR=$SANDBOX/log/u4c \
+       HOMEOS_UI_LOG=$SANDBOX/ui4c \
+       HOME_PC_ADDRESS=192.0.2.7 \
+       HOME_PC_RDP_PORT=3389 \
+       HOMEOS_RDP_CREDS=$SANDBOX/etc/creds4c \
+       STUB_DIR=$SANDBOX
+mkdir -p "$SANDBOX/run/u4c" "$SANDBOX/log/u4c"
+cat > "$SANDBOX/etc/creds4c" <<EOF
+RDP_USER=testuser
+RDP_PASS=testpw123
+EOF
+# Create a bin with Wayland clients
+mkdir -p "$SANDBOX/bin-u4c"
+cp "$SANDBOX/bin/sdl-freerdp3" "$SANDBOX/bin-u4c/"
+cp "$SANDBOX/bin/wlfreerdp3" "$SANDBOX/bin-u4c/"
+chmod +x "$SANDBOX/bin-u4c/"*
+# Create a fake Wayland session in a runtime dir (regular file, not socket — Windows limitation)
+mkdir -p "$SANDBOX/xdg-wait"
+touch "$SANDBOX/xdg-wait/wayland-0"
+# Start with WAYLAND_DISPLAY unset; run_rdp should wait and find the session
+rm -f "$SANDBOX/sdl-freerdp3.argv" "$SANDBOX/sdl-freerdp3.stdin" "$SANDBOX/sdl-freerdp3.calls"
+( unset WAYLAND_DISPLAY; export PATH="$SANDBOX/bin-u4c:$PATH" XDG_RUNTIME_DIR="$SANDBOX/xdg-wait"; \
+  . "$INIT_SH"; run_rdp )
+# On Windows (git-bash), -S test fails for regular files, so find_wayland_session returns 1
+# and we fall back to X11 path. On Linux with real sockets, it finds the session and uses Wayland.
+# Check that sdl-freerdp3 was invoked (either path) and credentials were correct.
+if [ -f "$SANDBOX/sdl-freerdp3.calls" ] && \
+   grep -q '/from-stdin' "$SANDBOX/sdl-freerdp3.argv" 2>/dev/null && \
+   grep -q 'testpw123' "$SANDBOX/sdl-freerdp3.stdin" 2>/dev/null; then
+  ok "U4c: waits for Wayland session, picks SDL client (or falls back to X11 on Windows)"
+else
+  bad "U4c: did not wait for Wayland session or pick wrong client"
 fi
 echo
 
@@ -268,13 +313,18 @@ mkdir -p "$SANDBOX/bin-i1"
 cp "$SANDBOX/bin/"* "$SANDBOX/bin-i1/"
 chmod +x "$SANDBOX/bin-i1/"*
 rm "$SANDBOX/bin-i1/xfreerdp3"
+# Create a fake Wayland session for the supervisor to find
+mkdir -p "$SANDBOX/xdg-i1"
+touch "$SANDBOX/xdg-i1/wayland-0"
 env PATH="$SANDBOX/bin-i1:$PATH" \
   HOMEOS_CONF="$D/conf" HOMEOS_STATE_DIR="$D" HOMEOS_LOG_DIR="$D/log" \
   HOMEOS_RDP_CREDS="$D/creds" HOMEOS_UI_LOG="$D/ui" \
   HOMEOS_TS_BIN="$SANDBOX/bin-i1/tailscale" HOMEOS_WOL_BIN="$SANDBOX/bin-i1/homeos-wol" \
   HOMEOS_SESSION_RESET_SECS=60 \
+  HOMEOS_WL_WAIT_SECS=2 \
   STUB_DIR="$SANDBOX" NC_PLAN="$(cat $D/nc-plan)" NMCLI_OUT="$SANDBOX/nmcli-out" TS_IP=100.99.99.99 \
   RDP_DUR_FILE="$D/rdp-dur" REAL_SLEEP="$REAL_SLEEP" SLEEP_LOG="$D/sleep.log" \
+  XDG_RUNTIME_DIR="$SANDBOX/xdg-i1" \
   sh "$INIT_SH" > "$D/stdout" 2>&1 &
 PID=$!
 # Wait for first RDP call

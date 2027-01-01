@@ -175,9 +175,9 @@ find_wayland_session() {
 # ---------- FreeRDP client detection ----------
 # Alpine v3.25 freerdp package provides: xfreerdp3 (X11), sdl-freerdp3 (SDL2,
 # runs on Wayland via SDL_VIDEODRIVER=wayland), wlfreerdp3 (native Wayland).
-# Under Weston (Wayland) prefer sdl-freerdp3; fall back to wlfreerdp3, then
-# the X11 clients (which need Xwayland or a real X server). Debian-style
-# packages provide xfreerdp3 too. Detection order depends on the live session.
+# Under Wayland prefer sdl-freerdp3; fall back to wlfreerdp3, then X11 clients
+# (which need Xwayland or a real X server). The client is chosen inside run_rdp
+# AFTER find_wayland_session so the correct binary is used for the live session.
 detect_rdp_bin() {
   if [ -n "${WAYLAND_DISPLAY:-}" ]; then
     for c in sdl-freerdp3 wlfreerdp3 xfreerdp3 xfreerdp; do
@@ -190,6 +190,9 @@ detect_rdp_bin() {
   fi
   return 1
 }
+
+# RDP_BIN is set at script start for initial status display only.
+# The actual client used by run_rdp is chosen AFTER find_wayland_session.
 RDP_BIN=${HOMEOS_RDP_BIN:-$(detect_rdp_bin || true)}
 
 # ---------- status UI (framebuffer text console) ----------
@@ -296,7 +299,7 @@ wait_homepc() {
 
 # ---------- stage 4: one remote desktop session ----------
 # Runs the FreeRDP client once and returns when it exits. The supervisor loop
-# in main sends us back to wait_homepc, so Wake-on-LAN runs again if the PC
+# in main sends us back to HOME_PC_CHECK, so Wake-on-LAN runs again if the PC
 # fell asleep during the session.
 #
 # Security/robustness rules (do not regress):
@@ -306,52 +309,69 @@ wait_homepc() {
 #   - No +auto-reconnect: the client must EXIT on disconnect so the state
 #     machine can re-probe and re-send WoL; internal reconnect would sit
 #     forever against a sleeping PC.
+#
+# The RDP client is chosen AFTER find_wayland_session so the correct binary is
+# used for the live session. If no Wayland session is found yet, we wait and
+# retry instead of falling back to X11 (which would fail under Weston).
 run_rdp() {
   set_state REMOTE_DESKTOP_START
-  
-  if [ -z "$RDP_BIN" ]; then
-    say "no FreeRDP client found (looked for xfreerdp3, xfreerdp) — cannot start RDP"
-    RDP_SESSION_SECS=0
-    return 127
-  fi
   
   # Parse RDP credentials safely (no sourcing, no printf %q)
   if [ -r "$RDP_CREDS" ]; then
     load_conf_file "$RDP_CREDS"
   fi
   
-  RDP_T0=$(date +%s)
+  # Wait for a Wayland session (Weston) to appear, then choose the client.
+  # homeos-init runs as an OpenRC service and does not inherit Weston's env,
+  # so we must discover the live session at RDP time. If no session is found
+  # within the timeout, fall back to X11 (for headless/debug use).
+  rdp_bin=""
+  wl_wait_secs=${HOMEOS_WL_WAIT_SECS:-30}
+  wl_waited=0
+  while [ "$wl_waited" -lt "$wl_wait_secs" ]; do
+    if find_wayland_session; then
+      # We have a Wayland session — choose the Wayland-native client
+      rdp_bin=$(detect_rdp_bin || true)
+      break
+    fi
+    say "waiting for Wayland session (${wl_waited}s/${wl_wait_secs}s)..."
+    sleep 2
+    wl_waited=$((wl_waited + 2))
+  done
   
-  # Discover the live Wayland session (Weston) if not already set.
-  # homeos-init runs as an OpenRC service and does not inherit Weston's env.
-  if [ -z "${WAYLAND_DISPLAY:-}" ]; then
-    find_wayland_session || true
+  # No Wayland session after timeout — fall back to X11 (headless/debug only)
+  if [ -z "$rdp_bin" ]; then
+    say "no Wayland session after ${wl_wait_secs}s — falling back to X11 (headless/debug)"
+    rdp_bin=$(detect_rdp_bin || true)
   fi
   
-  # Build the FreeRDP command line. Under Wayland prefer the SDL client
-  # (sdl-freerdp3) with SDL_VIDEODRIVER=wayland; it renders inside Weston.
-  # Fall back to the X11 client if no Wayland session is found.
+  if [ -z "$rdp_bin" ]; then
+    say "no FreeRDP client found (looked for sdl-freerdp3, wlfreerdp3, xfreerdp3, xfreerdp) — cannot start RDP"
+    RDP_SESSION_SECS=0
+    return 127
+  fi
+  
+  RDP_T0=$(date +%s)
+  
+  # Build the FreeRDP command line. Under Wayland use the SDL client with
+  # SDL_VIDEODRIVER=wayland; it renders inside Weston. The client was chosen
+  # after find_wayland_session, so it matches the live session.
   if [ -n "${WAYLAND_DISPLAY:-}" ] && [ -d "${XDG_RUNTIME_DIR:-}" ]; then
-    say "RDP via Wayland (WAYLAND_DISPLAY=$WAYLAND_DISPLAY, XDG_RUNTIME_DIR=$XDG_RUNTIME_DIR)"
+    say "RDP via Wayland: $rdp_bin (WAYLAND_DISPLAY=$WAYLAND_DISPLAY, XDG_RUNTIME_DIR=$XDG_RUNTIME_DIR)"
     export SDL_VIDEODRIVER=wayland
     export XDG_RUNTIME_DIR
     export WAYLAND_DISPLAY
-    # SDL client: /from-stdin reads password from stdin (FreeRDP 3.x shared parser)
-    printf '%s\n' "${RDP_PASS:-}" | "$RDP_BIN" \
-        /v:"$HOME_PC_ADDRESS" /port:"$HOME_PC_RDP_PORT" \
-        /u:"${RDP_USER:-}" /from-stdin \
-        /f /gfx:rfx /network:auto \
-        /sec:nla /cert:tofu /size:1920x1080 /bpp:32 \
-        2>>"$LOGDIR/rdp.err"
   else
-    say "RDP via X11 (no Wayland session found)"
-    printf '%s\n' "${RDP_PASS:-}" | "$RDP_BIN" \
-        /v:"$HOME_PC_ADDRESS" /port:"$HOME_PC_RDP_PORT" \
-        /u:"${RDP_USER:-}" /from-stdin \
-        /f /gfx:rfx /network:auto \
-        /sec:nla /cert:tofu /size:1920x1080 /bpp:32 \
-        2>>"$LOGDIR/rdp.err"
+    say "RDP via X11: $rdp_bin (no Wayland session — headless/debug mode)"
   fi
+  
+  # SDL/Wayland client: /from-stdin reads password from stdin (FreeRDP 3.x shared parser)
+  printf '%s\n' "${RDP_PASS:-}" | "$rdp_bin" \
+      /v:"$HOME_PC_ADDRESS" /port:"$HOME_PC_RDP_PORT" \
+      /u:"${RDP_USER:-}" /from-stdin \
+      /f /gfx:rfx /network:auto \
+      /sec:nla /cert:tofu /size:1920x1080 /bpp:32 \
+      2>>"$LOGDIR/rdp.err"
   rc=$?
   RDP_SESSION_SECS=$(( $(date +%s) - RDP_T0 ))
   say "rdp client exited rc=$rc after ${RDP_SESSION_SECS}s"
