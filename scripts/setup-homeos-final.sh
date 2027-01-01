@@ -21,6 +21,7 @@ apk add --no-cache \
     git \
     sudo \
     networkmanager \
+    networkmanager-cli \
     iptables \
     tailscale \
     freerdp \

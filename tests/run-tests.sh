@@ -83,9 +83,9 @@ else
 fi
 echo
 
-# --- U3: detect_rdp_bin prefers xfreerdp3, falls back to xfreerdp ---
+# --- U3: detect_rdp_bin prefers Wayland clients under Wayland, X11 otherwise ---
 echo "U3: FreeRDP binary detection"
-# binA: only xfreerdp
+# binA: only xfreerdp (X11-only environment)
 mkdir -p "$SANDBOX/binA"
 cp "$SANDBOX/bin/xfreerdp" "$SANDBOX/binA/"
 chmod +x "$SANDBOX/binA/xfreerdp"
@@ -105,16 +105,38 @@ if [ "$(cat "$SANDBOX/u3b")" = "${SANDBOX}/binB/xfreerdp3" ]; then
 else
   bad "U3b: xfreerdp3-only not detected"
 fi
-# binC: both → prefers xfreerdp3
+# binC: both X11 clients → prefers xfreerdp3
 mkdir -p "$SANDBOX/binC"
 cp "$SANDBOX/bin/xfreerdp" "$SANDBOX/binC/"
 cp "$SANDBOX/bin/xfreerdp3" "$SANDBOX/binC/"
 chmod +x "$SANDBOX/binC/"*
 ( export PATH="$SANDBOX/binC:$PATH"; . "$INIT_SH"; echo "${RDP_BIN:-}" ) > "$SANDBOX/u3c"
 if [ "$(cat "$SANDBOX/u3c")" = "${SANDBOX}/binC/xfreerdp3" ]; then
-  ok "U3c: both present → prefers xfreerdp3"
+  ok "U3c: both X11 present → prefers xfreerdp3"
 else
-  bad "U3c: both present → did not prefer xfreerdp3"
+  bad "U3c: both X11 present → did not prefer xfreerdp3"
+fi
+# binD: Wayland clients present + WAYLAND_DISPLAY set → prefers sdl-freerdp3
+mkdir -p "$SANDBOX/binD"
+cp "$SANDBOX/bin/sdl-freerdp3" "$SANDBOX/binD/"
+cp "$SANDBOX/bin/wlfreerdp3" "$SANDBOX/binD/"
+cp "$SANDBOX/bin/xfreerdp3" "$SANDBOX/binD/"
+chmod +x "$SANDBOX/binD/"*
+( export PATH="$SANDBOX/binD:$PATH" WAYLAND_DISPLAY=wayland-0; . "$INIT_SH"; echo "${RDP_BIN:-}" ) > "$SANDBOX/u3d"
+if [ "$(cat "$SANDBOX/u3d")" = "${SANDBOX}/binD/sdl-freerdp3" ]; then
+  ok "U3d: Wayland env → prefers sdl-freerdp3"
+else
+  bad "U3d: Wayland env → wrong binary: $(cat "$SANDBOX/u3d")"
+fi
+# binE: only wlfreerdp3 under Wayland → wlfreerdp3
+mkdir -p "$SANDBOX/binE"
+cp "$SANDBOX/bin/wlfreerdp3" "$SANDBOX/binE/"
+chmod +x "$SANDBOX/binE/wlfreerdp3"
+( export PATH="$SANDBOX/binE:$PATH" WAYLAND_DISPLAY=wayland-0; . "$INIT_SH"; echo "${RDP_BIN:-}" ) > "$SANDBOX/u3e"
+if [ "$(cat "$SANDBOX/u3e")" = "${SANDBOX}/binE/wlfreerdp3" ]; then
+  ok "U3e: Wayland env, SDL missing → wlfreerdp3"
+else
+  bad "U3e: Wayland env, SDL missing → wrong: $(cat "$SANDBOX/u3e")"
 fi
 echo
 
@@ -143,6 +165,38 @@ if grep -q '/from-stdin' "$SANDBOX/xfreerdp.argv" 2>/dev/null && \
   ok "U4: /from-stdin + /cert:tofu, no /p:, no /cert:ignore"
 else
   bad "U4: password/cert flags wrong"
+fi
+echo
+
+# --- U4b: run_rdp under Wayland uses SDL client and sets SDL_VIDEODRIVER ---
+echo "U4b: run_rdp Wayland path (SDL client, SDL_VIDEODRIVER=wayland)"
+export HOMEOS_STATE_DIR=$SANDBOX/run/u4b \
+       HOMEOS_LOG_DIR=$SANDBOX/log/u4b \
+       HOMEOS_UI_LOG=$SANDBOX/ui4b \
+       HOME_PC_ADDRESS=192.0.2.7 \
+       HOME_PC_RDP_PORT=3389 \
+       HOMEOS_RDP_CREDS=$SANDBOX/etc/creds4b \
+       STUB_DIR=$SANDBOX
+mkdir -p "$SANDBOX/run/u4b" "$SANDBOX/log/u4b"
+cat > "$SANDBOX/etc/creds4b" <<EOF
+RDP_USER=testuser
+RDP_PASS=testpw123
+EOF
+# Create a fake Wayland session: runtime dir with a wayland-* socket
+mkdir -p "$SANDBOX/xdg0"
+touch "$SANDBOX/xdg0/wayland-0"  # not a real socket, but find_wayland_session checks -S
+# For testing, we'll set WAYLAND_DISPLAY directly and verify the SDL path
+rm -f "$SANDBOX/sdl-freerdp3.argv" "$SANDBOX/sdl-freerdp3.stdin" "$SANDBOX/sdl-freerdp3.calls"
+( export PATH="$SANDBOX/bin:$PATH" WAYLAND_DISPLAY=wayland-0 XDG_RUNTIME_DIR="$SANDBOX/xdg0"; \
+  HOMEOS_RDP_BIN="$SANDBOX/bin/sdl-freerdp3"; \
+  . "$INIT_SH"; run_rdp )
+if [ -f "$SANDBOX/sdl-freerdp3.calls" ] && \
+   grep -q '/from-stdin' "$SANDBOX/sdl-freerdp3.argv" 2>/dev/null && \
+   grep -q 'testpw123' "$SANDBOX/sdl-freerdp3.stdin" 2>/dev/null && \
+   grep -q 'RDP via Wayland' "$SANDBOX/log/u4b/homeos.log" 2>/dev/null; then
+  ok "U4b: Wayland path uses SDL client, /from-stdin, logs Wayland"
+else
+  bad "U4b: Wayland path wrong"
 fi
 echo
 

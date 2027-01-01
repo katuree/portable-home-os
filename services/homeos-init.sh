@@ -45,39 +45,57 @@ if [ -f "$LOGFILE" ] && [ "$(wc -c < "$LOGFILE" 2>/dev/null || echo 0)" -gt 5242
   mv -f "$LOGFILE" "$LOGFILE.1" 2>/dev/null || true
 fi
 
-# config: /mnt/cfg/homeos.conf (read directly from HOMEOS_CFG partition)
-# Parse safely — never execute config as shell code (prevents injection)
-if [ -r "$CONF" ]; then
-  # Safe KEY=value parser: handles spaces, quotes, $ in values
-  while IFS= read -r line || [ -n "$line" ]; do
-    case "$line" in
+# ---------- safe config loader ----------
+# Load config from HOMEOS_CFG partition. Parse safely — never execute config
+# as shell code (prevents injection). Values with spaces, quotes, $ are literal.
+load_conf_file() {
+  _conf_file="$1"
+  [ -r "$_conf_file" ] || return 1
+
+  while IFS= read -r _conf_line || [ -n "$_conf_line" ]; do
+    case "$_conf_line" in
       ''|\#*) continue ;;
       *=*) ;;
       *) continue ;;
     esac
-    
-    key="${line%%=*}"
-    value="${line#*=}"
-    
-    # Validate key (must be valid shell identifier)
-    case "$key" in
+
+    _conf_key="${_conf_line%%=*}"
+    _conf_value="${_conf_line#*=}"
+
+    case "$_conf_key" in
       [A-Za-z_]*[A-Za-z0-9_]*) ;;
       *) continue ;;
     esac
-    
-    # Trim whitespace
-    key=$(echo "$key" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
-    value=$(echo "$value" | sed 's/^[[:space:]]*//')
-    
-    # Remove surrounding quotes
-    case "$value" in
-      \"*\") value="${value#\"}"; value="${value%\"}" ;;
-      \'*\') value="${value#\'}"; value="${value%\'}" ;;
+
+    # Trim whitespace from key (pure parameter expansion, no subshells)
+    while [ "${_conf_key#"${_conf_key%%[![:space:]]*}"}" != "$_conf_key" ]; do
+      _conf_key="${_conf_key#"${_conf_key%%[![:space:]]*}"}"
+    done
+    while [ "${_conf_key%"${_conf_key##*[![:space:]]}"}" != "$_conf_key" ]; do
+      _conf_key="${_conf_key%"${_conf_key##*[![:space:]]}"}"
+    done
+
+    # Trim leading whitespace from value (preserve trailing)
+    while [ "${_conf_value#"${_conf_value%%[![:space:]]*}"}" != "$_conf_value" ]; do
+      _conf_value="${_conf_value#"${_conf_value%%[![:space:]]*}"}"
+    done
+
+    # Remove one layer of surrounding quotes if present
+    case "$_conf_value" in
+      \"*\") _conf_value="${_conf_value#\"}"; _conf_value="${_conf_value%\"}" ;;
+      \'*\') _conf_value="${_conf_value#\'}"; _conf_value="${_conf_value%\'}" ;;
     esac
-    
-    # Export safely (printf %q escapes special chars)
-    export "$key=$(printf '%q' "$value")"
-  done < "$CONF"
+
+    # Assign directly — value is literal, never shell-expanded.
+    export "$_conf_key=$_conf_value"
+  done < "$_conf_file"
+
+  return 0
+}
+
+# Load main config
+if [ -r "$CONF" ]; then
+  load_conf_file "$CONF"
 fi
 
 # Extract HOME_PC_ADDRESS from config if present (for display in dashboard)
@@ -92,14 +110,84 @@ RECONNECT_BACKOFF_MAX=${RECONNECT_BACKOFF_MAX:-60}
 NET_RETRY_MIN=${NET_RETRY_MIN:-5}
 NET_RETRY_MAX=${NET_RETRY_MAX:-60}
 
-# ---------- FreeRDP client detection ----------
-# The image (Alpine, freerdp 3.31.0) provides /usr/bin/xfreerdp; Debian-style
-# packages provide /usr/bin/xfreerdp3. Use whichever the system actually has
-# instead of hardcoding one path.
-detect_rdp_bin() {
-  for c in xfreerdp3 xfreerdp; do
-    p=$(command -v "$c" 2>/dev/null) && [ -n "$p" ] && { echo "$p"; return 0; }
+# ---------- Wi-Fi profile loader ----------
+# Load NetworkManager profiles from HOMEOS_CFG/system-connections/*.nmconnection
+# and activate them. Called once per wait_network retry loop.
+load_wifi_profiles() {
+  CFG_DIR=${HOMEOS_CFG_DIR:-/mnt/cfg}
+  NM_CONNS="$CFG_DIR/system-connections"
+  
+  [ -d "$NM_CONNS" ] || return 0  # No Wi-Fi profiles directory — not an error
+  
+  # Check if NetworkManager is available
+  command -v nmcli >/dev/null 2>&1 || return 0  # No NM — skip silently
+  
+  # Wait for NM to be ready (max 10 seconds)
+  i=0
+  while [ "$i" -lt 10 ]; do
+    if nmcli -t -f DEVICE,STATE device status >/dev/null 2>&1; then
+      break
+    fi
+    sleep 1
+    i=$((i + 1))
   done
+  
+  # Import each .nmconnection file (idempotent — nmcli handles duplicates)
+  for f in "$NM_CONNS"/*.nmconnection; do
+    [ -f "$f" ] || continue
+    
+    # Use nmcli connection import to load the keyfile
+    # This is idempotent and safe to call repeatedly
+    nmcli connection import type keyfile file "$f" >/dev/null 2>&1 || true
+  done
+  
+  # Try to bring up each profile (idempotent — already-connected profiles are no-ops)
+  for conn in $(nmcli -t -f NAME connection show 2>/dev/null); do
+    nmcli connection up "$conn" >/dev/null 2>&1 || true
+  done
+  
+  return 0
+}
+
+# ---------- Wayland session discovery ----------
+# homeos-init runs as an OpenRC service and does NOT inherit Weston's
+# environment. Discover the live Wayland session (socket + runtime dir) at
+# RDP time instead of assuming env vars are set. Weston (started by
+# homeos-ui) creates $XDG_RUNTIME_DIR/wayland-<n> sockets; the default
+# runtime dir for root is /run/user/0 (exported by homeos-ui) or /run/user/1000.
+# Sets: WAYLAND_DISPLAY, XDG_RUNTIME_DIR (only if found and valid).
+find_wayland_session() {
+  _ws_dirs="/run/user/0 /run/user/1000 ${XDG_RUNTIME_DIR:-}"
+  for _ws_d in $_ws_dirs; do
+    [ -n "$_ws_d" ] && [ -d "$_ws_d" ] || continue
+    # Prefer the lowest-numbered live wayland socket
+    for _ws_s in "$_ws_d"/wayland-*; do
+      [ -S "$_ws_s" ] || continue
+      _ws_name=${_ws_s##*/}
+      export WAYLAND_DISPLAY="$_ws_name"
+      export XDG_RUNTIME_DIR="$_ws_d"
+      return 0
+    done
+  done
+  return 1
+}
+
+# ---------- FreeRDP client detection ----------
+# Alpine v3.25 freerdp package provides: xfreerdp3 (X11), sdl-freerdp3 (SDL2,
+# runs on Wayland via SDL_VIDEODRIVER=wayland), wlfreerdp3 (native Wayland).
+# Under Weston (Wayland) prefer sdl-freerdp3; fall back to wlfreerdp3, then
+# the X11 clients (which need Xwayland or a real X server). Debian-style
+# packages provide xfreerdp3 too. Detection order depends on the live session.
+detect_rdp_bin() {
+  if [ -n "${WAYLAND_DISPLAY:-}" ]; then
+    for c in sdl-freerdp3 wlfreerdp3 xfreerdp3 xfreerdp; do
+      p=$(command -v "$c" 2>/dev/null) && [ -n "$p" ] && { echo "$p"; return 0; }
+    done
+  else
+    for c in xfreerdp3 xfreerdp sdl-freerdp3 wlfreerdp3; do
+      p=$(command -v "$c" 2>/dev/null) && [ -n "$p" ] && { echo "$p"; return 0; }
+    done
+  fi
   return 1
 }
 RDP_BIN=${HOMEOS_RDP_BIN:-$(detect_rdp_bin || true)}
@@ -122,7 +210,14 @@ draw_status() {
 wait_network() {
   set_state NETWORK_CONNECTING
   tries=0; delay=$NET_RETRY_MIN
+  wifi_loaded=0
   while true; do
+    # Load Wi-Fi profiles from HOMEOS_CFG once at startup (not every retry)
+    if [ "$wifi_loaded" -eq 0 ]; then
+      load_wifi_profiles
+      wifi_loaded=1
+    fi
+    
     # NetworkManager connected? `nmcli -t -f DEVICE,STATE device status`
     # prints terse lines like "eth0:connected" — match ':connected$' and
     # ignore lo, which is never the uplink.
@@ -213,19 +308,50 @@ wait_homepc() {
 #     forever against a sleeping PC.
 run_rdp() {
   set_state REMOTE_DESKTOP_START
+  
   if [ -z "$RDP_BIN" ]; then
     say "no FreeRDP client found (looked for xfreerdp3, xfreerdp) — cannot start RDP"
     RDP_SESSION_SECS=0
     return 127
   fi
-  if [ -r "$RDP_CREDS" ]; then . "$RDP_CREDS"; fi
+  
+  # Parse RDP credentials safely (no sourcing, no printf %q)
+  if [ -r "$RDP_CREDS" ]; then
+    load_conf_file "$RDP_CREDS"
+  fi
+  
   RDP_T0=$(date +%s)
-  printf '%s\n' "${RDP_PASS:-}" | "$RDP_BIN" \
-      /v:"$HOME_PC_ADDRESS" /port:"$HOME_PC_RDP_PORT" \
-      /u:"${RDP_USER:-}" /from-stdin \
-      /f /gfx:rfx /network:auto \
-      /sec-nla /cert:tofu /size:1920x1080 /bpp:32 \
-      2>>"$LOGDIR/rdp.err"
+  
+  # Discover the live Wayland session (Weston) if not already set.
+  # homeos-init runs as an OpenRC service and does not inherit Weston's env.
+  if [ -z "${WAYLAND_DISPLAY:-}" ]; then
+    find_wayland_session || true
+  fi
+  
+  # Build the FreeRDP command line. Under Wayland prefer the SDL client
+  # (sdl-freerdp3) with SDL_VIDEODRIVER=wayland; it renders inside Weston.
+  # Fall back to the X11 client if no Wayland session is found.
+  if [ -n "${WAYLAND_DISPLAY:-}" ] && [ -d "${XDG_RUNTIME_DIR:-}" ]; then
+    say "RDP via Wayland (WAYLAND_DISPLAY=$WAYLAND_DISPLAY, XDG_RUNTIME_DIR=$XDG_RUNTIME_DIR)"
+    export SDL_VIDEODRIVER=wayland
+    export XDG_RUNTIME_DIR
+    export WAYLAND_DISPLAY
+    # SDL client: /from-stdin reads password from stdin (FreeRDP 3.x shared parser)
+    printf '%s\n' "${RDP_PASS:-}" | "$RDP_BIN" \
+        /v:"$HOME_PC_ADDRESS" /port:"$HOME_PC_RDP_PORT" \
+        /u:"${RDP_USER:-}" /from-stdin \
+        /f /gfx:rfx /network:auto \
+        /sec:nla /cert:tofu /size:1920x1080 /bpp:32 \
+        2>>"$LOGDIR/rdp.err"
+  else
+    say "RDP via X11 (no Wayland session found)"
+    printf '%s\n' "${RDP_PASS:-}" | "$RDP_BIN" \
+        /v:"$HOME_PC_ADDRESS" /port:"$HOME_PC_RDP_PORT" \
+        /u:"${RDP_USER:-}" /from-stdin \
+        /f /gfx:rfx /network:auto \
+        /sec:nla /cert:tofu /size:1920x1080 /bpp:32 \
+        2>>"$LOGDIR/rdp.err"
+  fi
   rc=$?
   RDP_SESSION_SECS=$(( $(date +%s) - RDP_T0 ))
   say "rdp client exited rc=$rc after ${RDP_SESSION_SECS}s"

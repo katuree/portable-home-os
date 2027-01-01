@@ -1,0 +1,17 @@
+#!/bin/sh
+# Stub: wlfreerdp3 — native Wayland FreeRDP client (Alpine v3.25)
+name=${0##*/}
+CALLS=${STUB_DIR:-/tmp}/$name.calls
+n=$(cat "$CALLS" 2>/dev/null || echo 0)
+n=$((n + 1))
+echo "$n" > "$CALLS"
+{ echo "--- call $n ---"; printf '%s\n' "$@"; } >> "${STUB_DIR:-/tmp}/$name.argv"
+hasstdin=0
+for a in "$@"; do case "$a" in /from-stdin) hasstdin=1 ;; esac; done
+if [ "$hasstdin" = 1 ] && [ ! -t 0 ]; then
+  timeout 0.5 cat >> "${STUB_DIR:-/tmp}/$name.stdin" 2>/dev/null || true
+fi
+dur=$(cat "${RDP_DUR_FILE:-/dev/null}" 2>/dev/null || echo 0)
+[ "${dur:-0}" -gt 0 ] 2>/dev/null && "$REAL_SLEEP" "$dur"
+rc=$(cat "${RDP_RC_FILE:-/dev/null}" 2>/dev/null || echo 0)
+exit "$rc"
