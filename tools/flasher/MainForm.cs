@@ -14,9 +14,9 @@ namespace HomeOSFlasher
     {
         private TextBox txtHomePCAddress, txtRDPort, txtMAC, txtRDPUser, txtRDPPass, 
                         txtTailscaleKey, txtWiFiName, txtWiFiPass, txtTrueNASAddress, txtTrueNASKey,
-                        txtRDPDomain;
+                        txtRDPDomain, txtImagePath;
         private ComboBox cboUSBDrive;
-        private Button btnFlash, btnUpdateSettings, btnRefresh;
+        private Button btnFlash, btnUpdateSettings, btnRefresh, btnBrowseImage, btnVHDTest;
         private Label lblDriveInfo, lblStatus, lblConfirmation;
         private TextBox txtConfirmation;
         private CheckBox chkUpdateOnly;
@@ -66,6 +66,14 @@ namespace HomeOSFlasher
             cboUSBDrive.SelectedIndexChanged += CboUSBDrive_SelectedIndexChanged;
             this.Controls.AddRange(new Control[] { lblDrive, cboUSBDrive, btnRefresh, lblDriveInfo });
             yPos += 60;
+
+            // Image File Selection
+            var lblImage = new Label { Text = "Image File:", Location = new Point(20, yPos), Width = labelWidth };
+            txtImagePath = new TextBox { Location = new Point(20 + labelWidth, yPos), Width = fieldWidth - 80 };
+            btnBrowseImage = new Button { Text = "Browse...", Location = new Point(20 + labelWidth + fieldWidth - 75, yPos), Width = 75 };
+            btnBrowseImage.Click += BtnBrowseImage_Click;
+            this.Controls.AddRange(new Control[] { lblImage, txtImagePath, btnBrowseImage });
+            yPos += 35;
 
             // Home PC Settings
             var grpHomePC = new GroupBox { Text = "Home PC Settings", Location = new Point(20, yPos), Size = new Size(650, 160) };
@@ -136,9 +144,11 @@ namespace HomeOSFlasher
             // Buttons
             btnFlash = new Button { Text = "Flash USB Drive", Location = new Point(20, yPos), Width = 150, Height = 40 };
             btnUpdateSettings = new Button { Text = "Update Settings Only", Location = new Point(180, yPos), Width = 150, Height = 40 };
+            btnVHDTest = new Button { Text = "VHD Test (Debug)", Location = new Point(340, yPos), Width = 150, Height = 40, Visible = true };
             btnFlash.Click += BtnFlash_Click;
             btnUpdateSettings.Click += BtnUpdateSettings_Click;
-            this.Controls.AddRange(new Control[] { btnFlash, btnUpdateSettings });
+            btnVHDTest.Click += BtnVHDTest_Click;
+            this.Controls.AddRange(new Control[] { btnFlash, btnUpdateSettings, btnVHDTest });
             yPos += 50;
 
             // Status
@@ -280,6 +290,39 @@ namespace HomeOSFlasher
             StartFlashProcess(true);
         }
 
+        private void BtnBrowseImage_Click(object sender, EventArgs e)
+        {
+            using (OpenFileDialog ofd = new OpenFileDialog())
+            {
+                ofd.Filter = "Disk Images (*.img)|*.img|All Files (*.*)|*.*";
+                ofd.Title = "Select Home OS Image File";
+                
+                if (ofd.ShowDialog() == DialogResult.OK)
+                {
+                    txtImagePath.Text = ofd.FileName;
+                }
+            }
+        }
+
+        private void BtnVHDTest_Click(object sender, EventArgs e)
+        {
+            // Debug-only: test flashing to a VHD file instead of physical disk
+            // This allows testing without physical hardware
+            using (SaveFileDialog sfd = new SaveFileDialog())
+            {
+                sfd.Filter = "VHD Files (*.vhd)|*.vhd|VHDX Files (*.vhdx)|*.vhdx";
+                sfd.Title = "Select VHD File for Test Flash";
+                
+                if (sfd.ShowDialog() == DialogResult.OK)
+                {
+                    lblStatus.Text = $"VHD Test: Writing to {Path.GetFileName(sfd.FileName)}...";
+                    // For now, just show that the button works
+                    MessageBox.Show("VHD test mode: This would write to " + sfd.FileName, 
+                                  "VHD Test", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                }
+            }
+        }
+
         private void StartFlashProcess(bool updateOnly)
         {
             if (!ValidateInputs())
@@ -360,10 +403,15 @@ namespace HomeOSFlasher
                 
                 if (!options.UpdateOnly)
                 {
-                    worker.ReportProgress(10, "Selecting image file...");
-                    // In a real implementation, you'd prompt for the image file or use a default path
-                    // For now, we'll assume the image is in the output/ directory
-                    selectedImagePath = Path.Combine(Application.StartupPath, "..", "..", "output", "alpine-ram.img");
+                    worker.ReportProgress(10, "Validating image file...");
+                    
+                    // Use the user-selected image file (no default!)
+                    selectedImagePath = txtImagePath.Text;
+                    
+                    if (string.IsNullOrWhiteSpace(selectedImagePath))
+                    {
+                        throw new InvalidOperationException("Please select an image file to flash.");
+                    }
                     
                     if (!File.Exists(selectedImagePath))
                     {
@@ -395,49 +443,44 @@ namespace HomeOSFlasher
 
         private void WriteConfigurationFiles(FlashOptions options, BackgroundWorker worker)
         {
-            // Find the HOMEOS_CFG partition or fall back to ESP
-            string configPartition = FindConfigPartition();
+            // Find the HOMEOS_CFG partition on the selected USB disk only
+            // NO fallback to ESP or other drives - only use HOMEOS_CFG on the selected disk
+            string configPartition = FindConfigPartitionOnSelectedDisk();
             
             if (string.IsNullOrEmpty(configPartition))
             {
                 throw new InvalidOperationException(
-                    "Could not find HOMEOS_CFG partition or ESP with config directory.\n" +
-                    "The image may not have been properly flashed.");
+                    "Could not find HOMEOS_CFG partition on the selected USB disk.\n" +
+                    "The image may not have been properly flashed, or the partition label is incorrect.");
             }
             
-            worker.ReportProgress(82, $"Writing config to {configPartition}...");
+            worker.ReportProgress(82, $"Writing config to ROOT of {configPartition}...");
             
             try
             {
-                // Create config directory if it doesn't exist
-                string configDir = Path.Combine(configPartition, "config");
-                if (!Directory.Exists(configDir))
-                {
-                    Directory.CreateDirectory(configDir);
-                }
-                
+                // Write config files to ROOT of HOMEOS_CFG partition (not a subfolder)
                 // Write homeos.conf
-                WriteHomeOSConf(configDir, options);
+                WriteHomeOSConf(configPartition, options);
                 
                 // Write tailscale.key if provided
                 if (!string.IsNullOrWhiteSpace(options.TailscaleKey))
                 {
-                    WriteTailscaleKey(configDir, options.TailscaleKey);
+                    WriteTailscaleKey(configPartition, options.TailscaleKey);
                 }
                 
                 // Write rdp.creds
-                WriteRDPCreds(configDir, options.RDPUser, options.RDPass, options.RDPDomain);
+                WriteRDPCreds(configPartition, options.RDPUser, options.RDPass, options.RDPDomain);
                 
                 // Write NetworkManager profile if Wi-Fi provided
                 if (!string.IsNullOrWhiteSpace(options.WiFiName) && !string.IsNullOrWhiteSpace(options.WiFiPass))
                 {
-                    WriteWiFiProfile(configDir, options.WiFiName, options.WiFiPass);
+                    WriteWiFiProfile(configPartition, options.WiFiName, options.WiFiPass);
                 }
                 
                 // Copy TrueNAS key if provided
                 if (!string.IsNullOrWhiteSpace(options.TrueNASKey))
                 {
-                    WriteTrueNASKey(configDir, options.TrueNASKey);
+                    WriteTrueNASKey(configPartition, options.TrueNASKey);
                 }
                 
                 worker.ReportProgress(88, "Configuration files written successfully");
@@ -448,27 +491,67 @@ namespace HomeOSFlasher
             }
         }
 
-        private string FindConfigPartition()
+        private string FindConfigPartitionOnSelectedDisk()
         {
-            // Try to find HOMEOS_CFG partition first
-            string homeosCfg = FindPartitionByLabel("HOMEOS_CFG");
-            if (!string.IsNullOrEmpty(homeosCfg) && Directory.Exists(homeosCfg))
+            // Find HOMEOS_CFG partition ONLY on the selected USB disk
+            // NO fallback to ESP, drive letters, or any other volume
+            try
             {
-                return homeosCfg;
-            }
-            
-            // Fall back to ESP mounted at /boot/efi or similar
-            string[] espPaths = { "E:\\", "F:\\", "G:\\", "H:\\" };
-            foreach (string path in espPaths)
-            {
-                if (Directory.Exists(path))
+                // Extract physical drive number from selected USB drive
+                string selectedDrive = cboUSBDrive.SelectedItem.ToString();
+                int driveNumber = ExtractDriveNumber(selectedDrive);
+                
+                if (driveNumber < 0)
                 {
-                    // Check if this looks like an ESP (has EFI directory)
-                    if (Directory.Exists(Path.Combine(path, "EFI")))
+                    return null;
+                }
+                
+                // Query partitions on this specific physical disk
+                // Use Win32_DiskPartition to find partitions on this disk
+                ManagementObjectSearcher searcher = new ManagementObjectSearcher(
+                    $"SELECT * FROM Win32_DiskPartition WHERE DiskIndex={driveNumber}");
+                
+                foreach (ManagementObject partition in searcher.Get())
+                {
+                    // Get the disk partition's associated logical disk
+                    string partitionDeviceID = partition["DeviceID"]?.ToString();
+                    if (string.IsNullOrEmpty(partitionDeviceID))
+                        continue;
+                    
+                    // Query for logical disk associated with this partition
+                    ManagementObjectSearcher diskSearcher = new ManagementObjectSearcher(
+                        $"ASSOCIATORS OF {{Win32_DiskPartition.DeviceID='{partitionDeviceID}'}} WHERE AssocClass=Win32_DiskDriveToDiskPartition");
+                    
+                    foreach (ManagementObject disk in diskSearcher.Get())
                     {
-                        return path;
+                        string diskDeviceID = disk["DeviceID"]?.ToString();
+                        if (string.IsNullOrEmpty(diskDeviceID))
+                            continue;
+                        
+                        // Now find the logical disk (volume) for this partition
+                        ManagementObjectSearcher volumeSearcher = new ManagementObjectSearcher(
+                            $"ASSOCIATORS OF {{Win32_DiskDrive.DeviceID='{diskDeviceID}'}} WHERE AssocClass=Win32_DiskDriveToDiskPartition");
+                        
+                        foreach (ManagementObject vol in volumeSearcher.Get())
+                        {
+                            // Check if this is the HOMEOS_CFG partition
+                            string volumeName = vol["Name"]?.ToString();
+                            if (volumeName == "HOMEOS_CFG")
+                            {
+                                // Get the drive letter for this volume
+                                string driveLetter = vol["DeviceID"]?.ToString();
+                                if (!string.IsNullOrEmpty(driveLetter) && Directory.Exists(driveLetter))
+                                {
+                                    return driveLetter;
+                                }
+                            }
+                        }
                     }
                 }
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine($"FindConfigPartitionOnSelectedDisk error: {ex.Message}");
             }
             
             return null;
