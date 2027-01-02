@@ -9,7 +9,11 @@ LOGDIR=/var/log/homeos
 mkdir -p "$OUT/cgi-bin" "$ROOT" "$LOGDIR"
 # Preserve kernel evidence across reboots; never include secret config contents.
 dmesg > "$LOGDIR/dmesg.log" 2>/dev/null || true
-[ -r /etc/homeos/homeos.conf ] && . /etc/homeos/homeos.conf || true
+# Load config from HOMEOS_CFG partition (not /etc/homeos)
+if [ -f /usr/libexec/homeos-conf.sh ]; then
+  . /usr/libexec/homeos-conf.sh
+fi
+[ -r /mnt/cfg/homeos.conf ] && load_conf_file /mnt/cfg/homeos.conf || true
 # Install local-only control endpoints for the kiosk dashboard.
 # They are served only on 127.0.0.1 and never exposed to the network.
 if [ -r /usr/libexec/homeos-ui/homeos-control.cgi ]; then
@@ -22,12 +26,15 @@ write_status() {
   vpn=$(command -v tailscale >/dev/null 2>&1 && tailscale ip -4 2>/dev/null | head -1 || true)
   [ -n "$vpn" ] || vpn=pending
   detail=$(cat /run/homeos/step 2>/dev/null || true)
-  printf '{"state":"%s","network":"%s","vpn":"%s","home_pc":"%s","detail":"%s"}\n' \
+  # Read RDP error if present (displayed on dashboard instead of dialog)
+  rdp_error=$(cat /run/homeos/rdp-error 2>/dev/null || true)
+  printf '{"state":"%s","network":"%s","vpn":"%s","home_pc":"%s","detail":"%s","rdp_error":"%s"}\n' \
     "$(printf %s "$st" | sed 's/["\\]/\\&/g')" \
     "$(printf %s "$net" | sed 's/["\\]/\\&/g')" \
     "$(printf %s "$vpn" | sed 's/["\\]/\\&/g')" \
     "$(printf %s "${HOME_PC_ADDRESS:-unset}" | sed 's/["\\]/\\&/g')" \
-    "$(printf %s "$detail" | sed 's/["\\]/\\&/g')" > "$OUT/status.json"
+    "$(printf %s "$detail" | sed 's/["\\]/\\&/g')" \
+    "$(printf %s "$rdp_error" | sed 's/["\\]/\\&/g')" > "$OUT/status.json"
 }
 serve() {
   if command -v httpd >/dev/null 2>&1; then

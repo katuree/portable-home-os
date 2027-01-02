@@ -13,7 +13,8 @@ namespace HomeOSFlasher
     public partial class MainForm : Form
     {
         private TextBox txtHomePCAddress, txtRDPort, txtMAC, txtRDPUser, txtRDPPass, 
-                        txtTailscaleKey, txtWiFiName, txtWiFiPass, txtTrueNASAddress, txtTrueNASKey;
+                        txtTailscaleKey, txtWiFiName, txtWiFiPass, txtTrueNASAddress, txtTrueNASKey,
+                        txtRDPDomain;
         private ComboBox cboUSBDrive;
         private Button btnFlash, btnUpdateSettings, btnRefresh;
         private Label lblDriveInfo, lblStatus, lblConfirmation;
@@ -84,8 +85,12 @@ namespace HomeOSFlasher
             var lblPass = new Label { Text = "RDP Password:", Location = new Point(10, 145), Width = labelWidth };
             txtRDPPass = new TextBox { Location = new Point(10 + labelWidth, 145), Width = fieldWidth, UseSystemPasswordChar = true };
             
+            var lblDomain = new Label { Text = "RDP Domain (Optional):", Location = new Point(10, 175), Width = labelWidth };
+            txtRDPDomain = new TextBox { Location = new Point(10 + labelWidth, 175), Width = fieldWidth };
+            
             grpHomePC.Controls.AddRange(new Control[] { lblAddress, txtHomePCAddress, lblPort, txtRDPort, 
-                                                        lblMAC, txtMAC, lblUser, txtRDPUser, lblPass, txtRDPPass });
+                                                        lblMAC, txtMAC, lblUser, txtRDPUser, lblPass, txtRDPPass,
+                                                        lblDomain, txtRDPDomain });
             this.Controls.Add(grpHomePC);
             yPos += 170;
 
@@ -297,6 +302,7 @@ namespace HomeOSFlasher
                 MAC = txtMAC.Text,
                 RDPUser = txtRDPUser.Text,
                 RDPass = txtRDPPass.Text,
+                RDPDomain = txtRDPDomain.Text,
                 TailscaleKey = txtTailscaleKey.Text,
                 WiFiName = txtWiFiName.Text,
                 WiFiPass = txtWiFiPass.Text,
@@ -420,7 +426,7 @@ namespace HomeOSFlasher
                 }
                 
                 // Write rdp.creds
-                WriteRDPCreds(configDir, options.RDPUser, options.RDPass);
+                WriteRDPCreds(configDir, options.RDPUser, options.RDPass, options.RDPDomain);
                 
                 // Write NetworkManager profile if Wi-Fi provided
                 if (!string.IsNullOrWhiteSpace(options.WiFiName) && !string.IsNullOrWhiteSpace(options.WiFiPass))
@@ -510,6 +516,23 @@ namespace HomeOSFlasher
             
             // Write as UTF-8 without BOM, with LF line endings
             File.WriteAllText(confPath, conf.ToString().Replace("\r\n", "\n"), 
+                new UTF8Encoding(false));
+        }
+
+        private void WriteRDPCreds(string configDir, string user, string pass, string domain)
+        {
+            string credsPath = Path.Combine(configDir, "rdp.creds");
+            StringBuilder creds = new StringBuilder();
+            creds.AppendLine($"RDP_USER={user}");
+            creds.AppendLine($"RDP_PASS={pass}");
+            
+            // Write RDP_DOMAIN if provided (prevents FreeRDP from prompting)
+            if (!string.IsNullOrWhiteSpace(domain))
+            {
+                creds.AppendLine($"RDP_DOMAIN={domain}");
+            }
+            
+            File.WriteAllText(credsPath, creds.ToString().Replace("\r\n", "\n"), 
                 new UTF8Encoding(false));
         }
 
@@ -825,6 +848,7 @@ namespace HomeOSFlasher
             public string MAC { get; set; }
             public string RDPUser { get; set; }
             public string RDPass { get; set; }
+            public string RDPDomain { get; set; }
             public string TailscaleKey { get; set; }
             public string WiFiName { get; set; }
             public string WiFiPass { get; set; }

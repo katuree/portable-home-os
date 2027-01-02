@@ -321,6 +321,15 @@ run_rdp() {
     load_conf_file "$RDP_CREDS"
   fi
   
+  # Trim trailing whitespace from RDP_USER and HOME_PC_ADDRESS (not password)
+  # Trailing spaces in username broke login on some Windows machines
+  if [ -n "${RDP_USER:-}" ]; then
+    RDP_USER="${RDP_USER%"${RDP_USER##*[![:space:]]}"}"
+  fi
+  if [ -n "${HOME_PC_ADDRESS:-}" ]; then
+    HOME_PC_ADDRESS="${HOME_PC_ADDRESS%"${HOME_PC_ADDRESS##*[![:space:]]}"}"
+  fi
+  
   # Wait for a Wayland session (Weston) to appear, then choose the client.
   # homeos-init runs as an OpenRC service and does not inherit Weston's env,
   # so we must discover the live session at RDP time. If no session is found
@@ -366,14 +375,41 @@ run_rdp() {
   fi
   
   # SDL/Wayland client: /from-stdin reads password from stdin (FreeRDP 3.x shared parser)
-  printf '%s\n' "${RDP_PASS:-}" | "$rdp_bin" \
-      /v:"$HOME_PC_ADDRESS" /port:"$HOME_PC_RDP_PORT" \
-      /u:"${RDP_USER:-}" /from-stdin \
-      /f /gfx:rfx /network:auto \
-      /sec:nla /cert:tofu /size:1920x1080 /bpp:32 \
-      2>>"$LOGDIR/rdp.err"
+  # Build FreeRDP command with optional RDP_DOMAIN (prevents domain prompt)
+  if [ -n "${RDP_DOMAIN:-}" ]; then
+    say "RDP with domain: $RDP_DOMAIN"
+    printf '%s\n' "${RDP_PASS:-}" | "$rdp_bin" \
+        /v:"$HOME_PC_ADDRESS" /port:"$HOME_PC_RDP_PORT" \
+        /u:"${RDP_USER:-}" /d:"$RDP_DOMAIN" /from-stdin \
+        /f /gfx:rfx /network:auto \
+        /sec:nla /cert:tofu /size:1920x1080 /bpp:32 \
+        2>>"$LOGDIR/rdp.err"
+  else
+    printf '%s\n' "${RDP_PASS:-}" | "$rdp_bin" \
+        /v:"$HOME_PC_ADDRESS" /port:"$HOME_PC_RDP_PORT" \
+        /u:"${RDP_USER:-}" /from-stdin \
+        /f /gfx:rfx /network:auto \
+        /sec:nla /cert:tofu /size:1920x1080 /bpp:32 \
+        2>>"$LOGDIR/rdp.err"
+  fi
   rc=$?
   RDP_SESSION_SECS=$(( $(date +%s) - RDP_T0 ))
+  
+  # Write RDP errors to dashboard-visible location (not dialog)
+  if [ "$rc" -ne 0 ]; then
+    # Extract last error from rdp.err log and write to dashboard
+    if [ -f "$LOGDIR/rdp.err" ]; then
+      error_msg=$(tail -20 "$LOGDIR/rdp.err" | grep -iE "(error|fail|denied|timeout)" | tail -1)
+      [ -n "$error_msg" ] || error_msg="RDP connection failed (rc=$rc)"
+      echo "$error_msg" > "$STATE_DIR/rdp-error"
+    else
+      echo "RDP connection failed (rc=$rc)" > "$STATE_DIR/rdp-error"
+    fi
+  else
+    # Clear error on success
+    rm -f "$STATE_DIR/rdp-error"
+  fi
+  
   say "rdp client exited rc=$rc after ${RDP_SESSION_SECS}s"
   return "$rc"
 }

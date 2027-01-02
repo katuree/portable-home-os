@@ -13,11 +13,16 @@
 #
 # Requires: busybox only (printf) + a 16/32bpp fb. Scaling: draws at fb size.
 
-CONF=/etc/homeos/homeos.conf
+CONF=/mnt/cfg/homeos.conf
 STATE=/run/homeos/state
 FB=${HOMEOS_FB:-/dev/fb0}
 REFRESH=${HOMEOS_UI_REFRESH:-2}
-[ -r "$CONF" ] && . "$CONF"
+
+# Load config from HOMEOS_CFG partition safely (no sourcing)
+if [ -f /usr/libexec/homeos-conf.sh ]; then
+  . /usr/libexec/homeos-conf.sh
+fi
+[ -r "$CONF" ] && load_conf_file "$CONF" || true
 
 fb_put_string() { :; }  # reserved; text mode uses console escape below
 
